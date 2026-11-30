@@ -7,7 +7,8 @@ Members: <name 1>, <name 2>, <name 3>
 ## Who wrote what
 | File | Author |
 |---|---|
-| eda.ipynb | <name> |
+| eda.ipynb | Brendan |
+| containerization and make folder | Jayden |
 | Dockerfile | Daniel |
 
 ## Development environment (Docker)
