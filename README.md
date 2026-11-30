@@ -1,15 +1,20 @@
 # egt309-singapore
 
+Predictive maintenance for EGT309 Project 1: predict `maintenance_required` (0 = no, 1 = yes) from machine sensor readings, so that an alert can be raised before unscheduled downtime.
+
 ## Group
 Group name: <team name>
-Members: <name 1>, <name 2>, <name 3>
+Members: Daniel <full name>, Brendan <full name>, Jayden <full name>
 
 ## Who wrote what
 | File | Author |
 |---|---|
 | eda.ipynb | Brendan |
-| containerization and make folder | Jayden |
-| Dockerfile | Daniel |
+| src/random_forest_model.py | Brendan |
+| src/decision_tree.py | Jayden |
+| src/gradient_boosting_model.py | Daniel |
+| Dockerfile, .gitignore (development environment) | Daniel |
+| Project folder structure | Jayden |
 
 ## Development environment (Docker)
 Requires Docker Desktop. From the project root:
@@ -22,19 +27,54 @@ Open the `http://127.0.0.1:8888/lab?token=...` link printed in the terminal.
 (On Mac/Linux/WSL use `"$(pwd):/app"`.)
 
 ## Data
-Place `proj_machine_readings.csv` in `data/`.
+`data/proj_machine_readings.csv` is included in the repository: 100,000 readings (one per minute, 50 machines, 1 Jan to 11 Mar 2025), 13 columns.
 
 ## Running the pipeline
-To be added (week 7).
+Each model can be run inside the Docker image from the project root. Anything after the image name replaces the default Jupyter command:
+```
+docker run --rm -v "${PWD}:/app" egt309-dev python src/random_forest_model.py
+docker run --rm -v "${PWD}:/app" egt309-dev python src/decision_tree.py --data data/proj_machine_readings.csv
+docker run --rm -v "${PWD}:/app" egt309-dev python src/gradient_boosting_model.py
+```
+Fitted models and outputs are written to `saved_model/`.
+Settings (hyperparameter grids, seed, threshold) are at the top of each file.
+`run.sh` (one command for the whole pipeline): to be added (week 8).
 
 ## Key EDA findings
-To be added.
+- **Target:** 19.7% of readings need maintenance (about 1 in 5), so plain accuracy is misleading.
+- **Missing values:** only `temperature` (14%). The gaps are not linked to the target, machine, status or time (all chi-square p > 0.3).
+- **Negative vibration (6.7%):** the absolute values have the same distribution as the positive readings (KS p = 0.58), so they are sign flips.
+- **Leakage in the derived columns:** each of these means maintenance in 100% of rows:
+  `machine_status = 2` (failure), any `failure_type` other than Normal, `anomaly_flag = 1`, `downtime_risk > 0`.
+  They describe a failure or anomaly that has already been detected, so they are not used as inputs.
+  `predicted_remaining_life` looks useful overall (AUC 0.765 on its own), but among non-anomaly rows its AUC is only 0.586, so it adds almost nothing beyond the sensors and is also left out.
+- **Two kinds of positive case:** 45.3% of readings needing maintenance are anomaly-flagged "obvious" cases; the rest look like normal readings. This limits recall for every model (see Evaluation metrics).
+- <more findings to be added by Brendan from the EDA notebook>
 
 ## Feature engineering
-To be added.
+Inputs: the five sensors (`temperature`, `vibration`, `humidity`, `pressure`, `energy_consumption`) plus:
+- `vibration` replaced by its absolute value (sign flips are recoverable).
+- `temperature_missing` (0/1) flag, so a model can still use the fact that the reading was missing.
+- Missing `temperature` filled with the median learned from the training data only (random forest, decision tree). Gradient boosting handles missing values natively, so it skips this step.
 
 ## Models and tuning
-To be added.
+All models use `class_weight="balanced"` for the 80/20 imbalance.
+
+**Gradient boosting** (`HistGradientBoostingClassifier`): builds trees one after another, each correcting the previous ones' mistakes, so it mainly reduces bias; strong on tabular data and handles missing temperature natively. Tuned with RandomizedSearchCV (10 combinations, 3-fold stratified CV, scored on PR-AUC) over `learning_rate`, `max_depth`, `max_iter` and `min_samples_leaf`. Early stopping halted at about 126 trees, so a `max_iter` above that has no effect. The alert threshold is chosen to maximise F1 on out-of-fold training predictions, never on the test set.
+
+**Random forest:** <to be added by Brendan>
+
+**Decision tree:** <to be added by Jayden>
 
 ## Evaluation metrics
-To be added.
+- **PR-AUC (average precision)** is the main score for comparing models: it does not depend on the alert threshold and suits imbalanced data (random guessing scores about 0.20).
+- **Recall** on the maintenance class matters most for an alert system: a missed machine means unplanned downtime, while a false alarm only costs an unnecessary check. Precision and F1 are reported alongside it.
+
+## Results
+<to be filled in once the group agrees on one train/test split and seed>
+
+| Model | PR-AUC | Recall | Precision | F1 |
+|---|---|---|---|---|
+| Random forest | | | | |
+| Decision tree | | | | |
+| Gradient boosting | | | | |
