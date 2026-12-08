@@ -14,6 +14,11 @@ data:
   target: maintenance_required           # 0 = no maintenance, 1 = maintenance
   sensors: [temperature, vibration, humidity, pressure, energy_consumption]
 
+feature_importance:     # permutation importance on the test set (common.compute_feature_importance)
+  scoring: average_precision  # the score whose drop is measured when a column is shuffled (PR-AUC)
+  n_repeats: 5                # shuffles per column; the result is their mean and std
+  sample_size: null           # test rows to use, as a stratified sample for speed (null = all rows)
+
 # ---- one section per model ------------------------------------------------ #
 gradient_boosting:
   model_path: saved_model/gradient_boosting.joblib

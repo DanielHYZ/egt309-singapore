@@ -11,12 +11,16 @@ Contents
 CONFIG           the settings from config.yaml, loaded once when this file is imported
 load_config      read config.yaml (paths, seed, test size, each model's grid)
 resolve          turn a path from config.yaml into a full path from the repo root
+setup_logging    turn on INFO log messages (call once in each model file)
 load_data        read the CSV (or a SQLite table) into a DataFrame
 FeatureBuilder   cleaning step used as the first step of every Pipeline
 split_data       one stratified train/test split, same seed for every model
 make_folds       the cross-validation folds used for tuning, same type for every model
 best_threshold   probability cut-off that maximises F-beta
-compute_metrics  PR-AUC, ROC-AUC, precision, recall, F1 and confusion matrix
+oof_threshold    the alert threshold, chosen on out-of-fold predictions of the training rows
+compute_metrics  PR-AUC, ROC-AUC, accuracy, precision, recall, F1 and confusion matrix
+compute_feature_importance  permutation importance, same settings for every model
+save_result_files  metrics CSV, feature-importance CSV and confusion-matrix PNG per model
 """
 
 import logging
@@ -26,11 +30,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yaml
+from matplotlib.figure import Figure
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.metrics import (average_precision_score, classification_report,
-                             confusion_matrix, f1_score, precision_recall_curve,
-                             precision_score, recall_score, roc_auc_score)
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import (ConfusionMatrixDisplay, accuracy_score, average_precision_score,
+                             classification_report, confusion_matrix, f1_score,
+                             precision_recall_curve, precision_score, recall_score,
+                             roc_auc_score)
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +58,16 @@ def resolve(path) -> Path:
     """Turn a path from config.yaml into a full path from the repo root."""
     path = Path(path)
     return path if path.is_absolute() else ROOT / path
+
+
+def setup_logging(level=logging.INFO) -> None:
+    """Show log messages as "13:45:02 INFO Best params: ...". Call once in each model file.
+
+    Without it Python hides INFO messages, including the classification report that
+    compute_metrics logs and the alert threshold that oof_threshold logs.
+    """
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%H:%M:%S")
 
 
 # The settings every model reads, e.g. CONFIG["random_state"] or CONFIG["gradient_boosting"]
@@ -151,11 +168,28 @@ def best_threshold(y_true, proba, beta: float = 1.0) -> float:
     return float(thresholds[int(np.argmax(fbeta))])
 
 
+def oof_threshold(pipeline, X, y, cv, beta: float = CONFIG["threshold_beta"]) -> float:
+    """Alert threshold from out-of-fold predictions on the training rows.
+
+    Each row is scored by a copy of the pipeline that never trained on it,
+    so the test set is never used to pick the threshold.
+    """
+    # cross_val_predict trains its own copy of the pipeline for each fold, so the pipeline
+    # passed in is not changed, whether or not it has been fitted already
+    oof_proba = cross_val_predict(pipeline, X, y, cv=cv, method="predict_proba")[:, 1]
+    threshold = best_threshold(y, oof_proba, beta)
+    logger.info("Alert threshold: %.3f (maximises F%g on out-of-fold predictions)",
+                threshold, beta)
+    return threshold
+
+
 def compute_metrics(y_true, proba, threshold: float = 0.5) -> dict:
     """Score predicted probabilities against the true labels.
 
     Returns a dict with:
     * pr_auc, roc_auc : threshold-free scores from the probabilities
+    * accuracy : share of all readings classified correctly at ``threshold`` (misleading on
+      its own: always answering "no maintenance" already scores about 0.80)
     * precision, recall, f1 : for the "maintenance" class at ``threshold``
     * threshold : the cut-off used
     * tn, fp, fn, tp : the confusion matrix counts
@@ -168,9 +202,67 @@ def compute_metrics(y_true, proba, threshold: float = 0.5) -> dict:
     return {
         "pr_auc": average_precision_score(y_true, proba),
         "roc_auc": roc_auc_score(y_true, proba),
+        "accuracy": accuracy_score(y_true, pred),                     # all readings right
         "precision": precision_score(y_true, pred, zero_division=0),  # alerts that were right
         "recall": recall_score(y_true, pred, zero_division=0),        # real cases caught
         "f1": f1_score(y_true, pred, zero_division=0),
         "threshold": float(threshold),
         "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
     }
+
+
+def compute_feature_importance(pipeline, X: pd.DataFrame, y, cfg: dict) -> pd.DataFrame:
+    """Permutation importance: how much the score drops when one input column is shuffled.
+
+    Shuffling a column keeps its values but breaks their link to the target, so a big drop
+    means the model relies on that column and a drop near 0 means it ignores it. Every model
+    calls this with the same settings (the feature_importance section of config.yaml), so
+    their tables can be compared directly.
+
+    pipeline : a fitted Pipeline (cleaning + model); the raw input columns of X are shuffled
+    X, y     : rows the model did not train on, normally the test set
+
+    Returns a DataFrame with feature, importance (mean drop over the repeats) and std
+    (spread over the repeats), most important first.
+    """
+    fi_cfg = cfg["feature_importance"]
+    sample = fi_cfg.get("sample_size")
+    if sample and len(X) > sample:
+        # Stratified, so the sample keeps the ~20% positive rate that PR-AUC depends on
+        X, _, y, _ = train_test_split(X, y, train_size=sample, stratify=y,
+                                      random_state=cfg["random_state"])
+    result = permutation_importance(pipeline, X, y, scoring=fi_cfg["scoring"],
+                                    n_repeats=fi_cfg["n_repeats"],
+                                    random_state=cfg["random_state"])
+    return (pd.DataFrame({"feature": X.columns, "importance": result.importances_mean,
+                          "std": result.importances_std})
+            .sort_values("importance", ascending=False, ignore_index=True))
+
+
+def save_result_files(name: str, metrics: dict, importance: pd.DataFrame, output_dir) -> Path:
+    """Write the result files every model produces, in the same format for all three.
+
+    <name>_metrics.csv             one row: the dict from compute_metrics
+    <name>_feature_importance.csv  the table from compute_feature_importance
+    <name>_confusion_matrix.png    test-set confusion matrix at the alert threshold
+
+    name is the file prefix, e.g. "random_forest"; the chart title is made from it.
+    The confusion matrix is drawn from the tn/fp/fn/tp counts in ``metrics``, so the PNG
+    always matches the CSV. Model-specific charts (such as a tree diagram) stay in the
+    model's own file. Returns the output folder.
+    """
+    output_dir = resolve(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([metrics]).to_csv(output_dir / f"{name}_metrics.csv", index=False)
+    importance.to_csv(output_dir / f"{name}_feature_importance.csv", index=False)
+
+    counts = np.array([[metrics["tn"], metrics["fp"]], [metrics["fn"], metrics["tp"]]])
+    # A bare Figure (not pyplot): nothing pops up and no GUI backend is needed
+    fig = Figure(figsize=(6, 5))
+    ax = fig.subplots()
+    ConfusionMatrixDisplay(counts, display_labels=["No maintenance", "Maintenance"]).plot(
+        ax=ax, cmap="Blues", values_format="d", colorbar=False)
+    ax.set_title(f"{name.replace('_', ' ').title()} — held-out test set")
+    fig.tight_layout()
+    fig.savefig(output_dir / f"{name}_confusion_matrix.png", dpi=150)
+    return output_dir
