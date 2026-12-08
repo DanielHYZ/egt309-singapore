@@ -9,12 +9,16 @@ What this file does
 4. Tunes the boosting hyper-parameters with ``RandomizedSearchCV`` on the training set only.
 5. Chooses the alert threshold from out-of-fold predictions on the training set.
 6. Evaluates the tuned model on the untouched test set.
-7. Saves the fitted pipeline and its threshold to ``saved_model/gradient_boosting.joblib``.
+7. Ranks the sensors by permutation importance on the test set.
+8. Writes the result files to ``saved_model/``: metrics CSV, feature-importance CSV and
+   confusion-matrix PNG (the same three files as the other models).
+9. Saves the fitted pipeline and its threshold to ``saved_model/gradient_boosting.joblib``.
 
 Design choices (kept the same as the other models so they compare fairly)
 -------------------------------------------------------------------------
-* Shared code: loading, cleaning, the train/test split, the CV folds, the alert threshold
-  and the metrics all come from common.py, so every model does them the same way.
+* Shared code: loading, cleaning, the train/test split, the CV folds, the alert threshold,
+  the metrics, feature importance, the result files and the logging setup all come from
+  common.py, so every model does them the same way.
 * Inputs: the five sensor readings only. The derived columns (machine_status, anomaly_flag,
   failure_type, predicted_remaining_life, downtime_risk) reproduce the target, so they leak it.
 * Cleaning: ``FeatureBuilder`` takes abs(vibration) (negative values are sign flips) and adds a
@@ -37,16 +41,16 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.model_selection import RandomizedSearchCV, cross_val_predict
+from sklearn.model_selection import RandomizedSearchCV
 from sklearn.pipeline import Pipeline
 
 # Shared code, imported (not copied) so every model does these steps the same way
-from common import (CONFIG, FeatureBuilder, best_threshold, compute_metrics, load_data,
-                    make_folds, resolve, split_data)
+from common import (CONFIG, FeatureBuilder, compute_feature_importance, compute_metrics,
+                    load_data, make_folds, oof_threshold, resolve, save_result_files,
+                    setup_logging, split_data)
 
 # Log messages show the time and level, e.g. "13:45:02 INFO Best params: ..."
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                    datefmt="%H:%M:%S")
+setup_logging()
 logger = logging.getLogger(__name__)
 
 # %% 2. Settings (all tunable values live in config.yaml, not inside the code below)
@@ -151,12 +155,7 @@ class GradientBoostingMaintenanceModel:
 
         # Out-of-fold predictions: each training row is predicted by a model that did NOT
         # train on it, so the threshold is chosen on "unseen" data without touching the test set.
-        # cross_val_predict trains fresh copies of the best pipeline, one per fold.
-        oof_proba = cross_val_predict(self.pipeline_, X, y, cv=cv,
-                                      method="predict_proba")[:, 1]
-        self.threshold_ = best_threshold(y, oof_proba, self.beta)
-        logger.info("Alert threshold: %.3f (maximises F%g on out-of-fold predictions)",
-                    self.threshold_, self.beta)
+        self.threshold_ = oof_threshold(self.pipeline_, X, y, cv, self.beta)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
@@ -171,10 +170,23 @@ class GradientBoostingMaintenanceModel:
         """
         Score the fitted model on data it has not seen (the test set).
 
-        Returns the dict from common.compute_metrics: pr_auc, roc_auc, then precision,
-        recall and f1 at the tuned threshold, the threshold itself and tn, fp, fn, tp.
+        Returns the dict from common.compute_metrics: pr_auc, roc_auc, then accuracy,
+        precision, recall and f1 at the tuned threshold, the threshold itself and
+        tn, fp, fn, tp.
         """
         return compute_metrics(y, self.predict_proba(X), self.threshold_)
+
+    def feature_importance(self, X: pd.DataFrame, y) -> pd.DataFrame:
+        """
+        Rank the sensors by permutation importance on data the model has not seen (the test set).
+
+        Each sensor column is shuffled in turn and the drop in PR-AUC is measured: a big drop
+        means the model relies on that sensor. Uses common.compute_feature_importance with the
+        settings in config.yaml, so the table compares directly with the other models.
+
+        Returns a DataFrame with feature, importance and std, most important first.
+        """
+        return compute_feature_importance(self.pipeline_, X[SENSOR_FEATURES], y, CONFIG)
 
     def save(self, path=MODEL_PATH) -> Path:
         """Save the fitted pipeline together with its threshold, creating the folder if needed."""
@@ -192,7 +204,7 @@ class GradientBoostingMaintenanceModel:
         return model
 
 
-# %% 4. Run: load -> split -> train -> evaluate -> save
+# %% 4. Run: load -> split -> train -> evaluate -> feature importance -> save
 # Only runs when the file is executed directly, not when it is imported elsewhere
 if __name__ == "__main__":
     df = load_data(CONFIG["data"]["path"], CONFIG["data"]["table"])
@@ -200,5 +212,10 @@ if __name__ == "__main__":
     X_train, X_test, y_train, y_test = split_data(df, CONFIG)
 
     model = GradientBoostingMaintenanceModel().fit(X_train, y_train)
-    print(pd.Series(model.evaluate(X_test, y_test)).round(4).to_string())
+    metrics = model.evaluate(X_test, y_test)
+    print(pd.Series(metrics).round(4).to_string())
+    importance = model.feature_importance(X_test, y_test)
+    print(importance.round(4).to_string(index=False))
+    print(f"Result files saved to "
+          f"{save_result_files('gradient_boosting', metrics, importance, MODEL_PATH.parent)}")
     print(f"Model saved to {model.save()}")
