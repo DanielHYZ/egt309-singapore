@@ -11,8 +11,6 @@
 # anomaly_flag, failure_type, predicted_remaining_life, downtime_risk) reproduce the target
 # exactly, i.e. they leak it, so they are left out.
 #
-# The class (cell 3) is import-safe: `from random_forest_model import
-# RandomForestMaintenanceModel` does not retrain anything. The run cells (4-9) only execute
 # when the file is run directly. Loading, cleaning and the alert threshold come from common.py.
 
 # %% 1. Imports
@@ -35,46 +33,33 @@ from sklearn.model_selection import (RandomizedSearchCV, StratifiedKFold,
                                      cross_val_predict, train_test_split)
 from sklearn.pipeline import Pipeline
 
-# Shared code, imported (not copied) so every model does these steps the same way
-from common import FeatureBuilder, best_threshold, load_data
+# Shared code from the common python file
+from common import CONFIG, FeatureBuilder, best_threshold, load_data, resolve, split_data
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
-# %% 2. Settings (move these into your shared config file if the group uses one)
-RANDOM_STATE = 42
-TARGET = "maintenance_required"
-SENSOR_FEATURES = ["temperature", "vibration", "humidity", "pressure", "energy_consumption"]
+#Settings (all tunable values live in config.yaml, not inside the code below)
+RF_CFG = CONFIG["random_forest"]            # this model's section of config.yaml
+RANDOM_STATE = CONFIG["random_state"]       # same seed as the other models -> same train/test rows
+TARGET = CONFIG["data"]["target"]
+SENSOR_FEATURES = CONFIG["data"]["sensors"]
 
 # Data source: a CSV file, or a SQLite .db file (then TABLE_NAME is used)
-DATA_PATH = "data/proj_machine_readings.csv"
-TABLE_NAME = "machine_readings"
-USE_CALENDAR_FEATURES = False       # True adds hour and weekday from `timestamp`
-TEST_SIZE = 0.2
-MODEL_PATH = Path("saved_model/random_forest.joblib")
+DATA_PATH = CONFIG["data"]["path"]
+TABLE_NAME = CONFIG["data"]["table"]
+USE_CALENDAR_FEATURES = RF_CFG["calendar_features"]   # True adds hour and weekday from `timestamp`
+MODEL_PATH = resolve(RF_CFG["model_path"])
 
-RF_PARAMS = {                       # fixed settings, not tuned
-    "n_estimators": 200,
-    "class_weight": "balanced_subsample",   # handles the 80/20 imbalance
-    "n_jobs": -1,
-    "random_state": RANDOM_STATE,
-}
-PARAM_SPACE = {                     # searched by RandomizedSearchCV
-    "max_depth": [4, 6, 10, 16],
-    "min_samples_leaf": [1, 5, 20, 50],
-    "max_features": ["sqrt", 0.6, 1.0],
-}
-TUNING = {
-    "n_iter": 8,                    # random-search candidates
-    "cv_folds": 3,
-    "scoring": "average_precision", # PR-AUC, suited to imbalanced data
-    "sample_size": 30_000,          # tune on a stratified subsample for speed (None = all rows)
-}
-THRESHOLD_BETA = 1.0                # F-beta used to choose the alert threshold (1.0 = F1)
+RF_PARAMS = {**RF_CFG["params"], "random_state": RANDOM_STATE}  # fixed settings, not tuned
+PARAM_SPACE = RF_CFG["param_space"]         # searched by RandomizedSearchCV
+TUNING = RF_CFG["tuning"]                   # n_iter, cv_folds, scoring, sample_size
+THRESHOLD_BETA = CONFIG["threshold_beta"]   # F-beta used to choose the alert threshold
+                                            # (1.0 = F1, 2.0 = recall counts twice as much)
 
 
-# %% 3. The model: tune -> choose threshold -> fit -> evaluate -> save
+#The model: tune -> choose threshold -> fit -> evaluate -> save
 class RandomForestMaintenanceModel:
     """Random Forest alert model for predicting ``maintenance_required``."""
 
@@ -203,41 +188,37 @@ class RandomForestMaintenanceModel:
             setattr(main, "RandomForestMaintenanceModel", RandomForestMaintenanceModel)
         return joblib.load(path)
 
+# ## Run the pipeline(run when file is executed)
 
-# %% [markdown]
-# ## Run the pipeline
-# The cells below only execute when this file is run directly (not when it is imported).
-
-# %% 4. Load the data
+# Load the data
 if __name__ == "__main__":
     df = load_data(DATA_PATH, TABLE_NAME)
     print(f"{df.shape[0]:,} rows x {df.shape[1]} columns")
     print(f"Positive rate: {df[TARGET].mean():.3f}")
 
-# %% 5. Stratified train/test split
+# Stratified train/test split
 if __name__ == "__main__":
     input_cols = SENSOR_FEATURES + (["timestamp"] if USE_CALENDAR_FEATURES else [])
-    X_train, X_test, y_train, y_test = train_test_split(
-        df[input_cols], df[TARGET], test_size=TEST_SIZE, stratify=df[TARGET],
-        random_state=RANDOM_STATE)
+    # common.split_data: same rows, seed, size and stratification as the other models
+    X_train, X_test, y_train, y_test = split_data(df, CONFIG, columns=input_cols)
     print(f"Train {len(X_train):,} rows | test {len(X_test):,} rows | "
           f"positive rate train {y_train.mean():.3f}, test {y_test.mean():.3f}")
 
-# %% 6. Train: tune hyper-parameters, choose the alert threshold, fit
+# Train: tune hyper-parameters, choose the alert threshold, fit
 if __name__ == "__main__":
     model = RandomForestMaintenanceModel(calendar_features=USE_CALENDAR_FEATURES)
     model.fit(X_train, y_train)
 
-# %% 7. Evaluate on the held-out test set
+# Evaluate on the held-out test set
 if __name__ == "__main__":
     metrics = model.evaluate(X_test, y_test)
     print(pd.Series(metrics).round(4).to_string())
 
-# %% 8. Which features matter? (permutation importance)
+# Which features matter? (permutation importance)
 if __name__ == "__main__":
     importance = model.feature_importance(X_test, y_test)
     print(importance.round(4).to_string(index=False))
 
-# %% 9. Save the model
+# Save the model
 if __name__ == "__main__":
     print(f"Model saved to {model.save()}")
