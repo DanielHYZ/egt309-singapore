@@ -86,6 +86,6 @@ Random forest and decision tree: <to be filled in by Brendan and Jayden from the
 
 | Model | PR-AUC | Recall | Precision | F1 |
 |---|---|---|---|---|
-| Random forest | | | | |
+| Random forest | 0.575 | 0.400 | 1.00 | 0.571 |
 | Decision tree | | | | |
 | Gradient boosting | 0.606 | 0.398 | 0.989 | 0.567 |
