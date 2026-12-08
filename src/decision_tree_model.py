@@ -32,14 +32,9 @@ matplotlib.use("Agg")  # Generate PNG images even without an open desktop window
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.impute import SimpleImputer
-from sklearn.inspection import permutation_importance
-from sklearn.metrics import accuracy_score, classification_report, ConfusionMatrixDisplay
-from sklearn.model_selection import (
-    RandomizedSearchCV,
-    cross_val_predict,
-)
+from sklearn.model_selection import RandomizedSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 
@@ -67,8 +62,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
 
 from src.common import (
     FeatureBuilder as SharedFeatureBuilder,
-    best_threshold, compute_metrics, load_config, load_data, make_folds,
-    resolve as repo_path, split_data,
+    compute_feature_importance, compute_metrics, load_config, load_data, make_folds,
+    oof_threshold, resolve as repo_path, save_result_files, setup_logging, split_data,
 )
 
 
@@ -164,9 +159,7 @@ class DecisionTreeMaintenanceModel:
         self.cv_score_ = float(search.best_score_)
 
         # Out-of-fold probabilities do not use the held-out final test set.
-        out_of_fold = cross_val_predict(clone(self.pipeline_), X, y, cv=cv,
-                                        method="predict_proba", n_jobs=-1)[:, 1]
-        self.threshold_ = best_threshold(y, out_of_fold, self.beta)
+        self.threshold_ = oof_threshold(self.pipeline_, X, y, cv, self.beta)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
@@ -188,44 +181,27 @@ class DecisionTreeMaintenanceModel:
 
         Recall is important because a missed maintenance case (FN) can cause
         unexpected machine downtime. PR-AUC helps assess the minority class.
+        The classification report is logged by common.compute_metrics.
         """
-        probability = self.predict_proba(X)
-        prediction = (probability >= self.threshold_).astype(int)
-        print("\nClassification report:\n" + classification_report(
-            y, prediction, labels=[0, 1], target_names=["no maintenance", "maintenance"],
-            zero_division=0,
-        ))
-        return {
-            "accuracy": accuracy_score(y, prediction),
-            **compute_metrics(y, probability, self.threshold_),
-        }
+        return compute_metrics(y, self.predict_proba(X), self.threshold_)
 
-    def feature_importance(self, X: pd.DataFrame, y: pd.Series,
-                           n_repeats: int = 3, sample_size: int = 4000) -> pd.DataFrame:
+    def feature_importance(self, X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
         """Measure changes in PR-AUC when each original feature is shuffled.
+
+        Uses the shared common.compute_feature_importance with the settings in
+        config.yaml (feature_importance section), same as the other models.
 
         Args:
             X: Held-out test feature DataFrame.
             y: Corresponding test labels.
-            n_repeats: Number of times to shuffle each feature.
-            sample_size: Maximum observations to use for faster reporting.
 
         Returns:
             DataFrame ranking the five sensor features by permutation importance.
         """
         if self.pipeline_ is None:
             raise RuntimeError("Fit the model first.")
-        X = X[self.feature_columns]
-        if len(X) > sample_size:
-            X = X.sample(n=sample_size, random_state=self.random_state)
-            y = y.loc[X.index]
-        scores = permutation_importance(self.pipeline_, X, y,
-                                        scoring="average_precision", n_repeats=n_repeats,
-                                        random_state=self.random_state)
-        return pd.DataFrame({"feature": self.feature_columns,
-                             "importance": scores.importances_mean,
-                             "std": scores.importances_std}).sort_values(
-                                 "importance", ascending=False, ignore_index=True)
+        return compute_feature_importance(self.pipeline_, X[self.feature_columns], y,
+                                          self.config)
 
     def save_results(self, X_test: pd.DataFrame, y_test: pd.Series,
                      metrics: dict, output_dir: Path | None = None,
@@ -234,27 +210,17 @@ class DecisionTreeMaintenanceModel:
 
         Files:
             decision_tree_metrics.csv, decision_tree_feature_importance.csv,
-            decision_tree_confusion_matrix.png, decision_tree_structure.png,
+            decision_tree_confusion_matrix.png (common.save_result_files, same
+            format as the other models), decision_tree_structure.png,
             decision_tree.joblib (the pipeline and chosen threshold).
         """
         if self.pipeline_ is None:
             raise RuntimeError("Fit the model first.")
         section = self.config["decision_tree"]
-        output_dir = repo_path(output_dir or section.get("output_dir", "saved_model"))
         model_path = repo_path(model_path or section["model_path"])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([metrics]).to_csv(output_dir / "decision_tree_metrics.csv", index=False)
         importance = self.feature_importance(X_test, y_test)
-        importance.to_csv(output_dir / "decision_tree_feature_importance.csv", index=False)
-
-        prediction = self.predict(X_test)
-        fig, ax = plt.subplots(figsize=(6, 5))
-        ConfusionMatrixDisplay.from_predictions(y_test, prediction, display_labels=["No", "Yes"],
-                                                cmap="Blues", colorbar=False, ax=ax)
-        ax.set_title("Decision Tree — Maintenance Prediction")
-        fig.tight_layout()
-        fig.savefig(output_dir / "decision_tree_confusion_matrix.png", dpi=160)
-        plt.close(fig)
+        output_dir = save_result_files("decision_tree", metrics, importance,
+                                       output_dir or section.get("output_dir", "saved_model"))
 
         fig, ax = plt.subplots(figsize=(18, 8))
         plotted_features = self.feature_columns + ["temperature_missing"]
@@ -279,6 +245,7 @@ def main() -> None:
     This direct-run function is optional for integration: another script can
     import ``DecisionTreeMaintenanceModel`` without immediately training it.
     """
+    setup_logging()  # shows the tuning, threshold and classification-report log messages
     parser = argparse.ArgumentParser(description="EGT309 Decision Tree model")
     parser.add_argument("--data", type=Path, default=None, help="Override CSV or SQLite input path")
     parser.add_argument("--max-rows", type=int, default=None,
