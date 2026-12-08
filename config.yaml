@@ -1,0 +1,33 @@
+# Settings for the EGT309 Project 1 models, read by src/common.py (load_config).
+# Paths are relative to the repo root. `null` means None in Python.
+# Changing a shared value here changes it for every model that uses common.py.
+
+# ---- shared by every model ------------------------------------------------ #
+random_state: 42        # same seed for every model -> same train/test rows
+test_size: 0.2          # 20% of rows held back for the final test
+threshold_beta: 1.0     # F-beta for the alert threshold: 1.0 = F1 (precision and recall
+                        # equally important), 2.0 = recall counts twice as much (F2)
+
+data:
+  path: data/proj_machine_readings.csv   # a CSV, or a SQLite .db file
+  table: machine_readings                # only used for a SQLite file
+  target: maintenance_required           # 0 = no maintenance, 1 = maintenance
+  sensors: [temperature, vibration, humidity, pressure, energy_consumption]
+
+# ---- one section per model ------------------------------------------------ #
+gradient_boosting:
+  model_path: saved_model/gradient_boosting.joblib
+  params:                       # fixed settings, not tuned (random_state is added from above)
+    class_weight: balanced      # handles the 80/20 imbalance
+    early_stopping: true        # stop adding trees when the validation score stops improving
+  param_space:                  # searched by RandomizedSearchCV
+    learning_rate: [0.03, 0.05, 0.1, 0.2]   # how big a step each new tree takes (small = slower but safer)
+    max_depth: [3, 5, 8, null]              # how deep each tree may grow (null = no limit)
+    max_iter: [100, 200, 300, 500]          # how many trees to build; early stopping may stop sooner
+    min_samples_leaf: [10, 20, 50, 100]     # fewest rows allowed in a leaf (bigger = less overfitting)
+  tuning:
+    n_iter: 10                  # number of random combinations to try
+    cv_folds: 3                 # cross-validation folds per combination
+    scoring: average_precision  # PR-AUC: suits imbalanced data, threshold-free
+
+# random_forest: and decision_tree: sections go here when those files switch to common.py

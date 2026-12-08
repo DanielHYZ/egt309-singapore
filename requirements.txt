@@ -6,3 +6,4 @@ seaborn
 joblib
 jupyterlab
 scipy
+pyyaml
