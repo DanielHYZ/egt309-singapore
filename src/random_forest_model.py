@@ -11,6 +11,8 @@
 # anomaly_flag, failure_type, predicted_remaining_life, downtime_risk) reproduce the target
 # exactly, i.e. they leak it, so they are left out.
 #
+# The class (cell 3) is import-safe: `from random_forest_model import
+# RandomForestMaintenanceModel` does not retrain anything. The run cells (4-10) only execute
 # when the file is run directly. Loading, cleaning and the alert threshold come from common.py.
 
 # %% 1. Imports
@@ -20,6 +22,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import joblib
+import matplotlib
+matplotlib.use("Agg")  # Save charts as PNG without needing a GUI.
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.base import clone
@@ -27,20 +32,20 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (average_precision_score, classification_report,
-                             confusion_matrix, f1_score, precision_score,
-                             recall_score, roc_auc_score)
+                             confusion_matrix, f1_score, precision_recall_curve,
+                             precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import (RandomizedSearchCV, StratifiedKFold,
                                      cross_val_predict, train_test_split)
 from sklearn.pipeline import Pipeline
 
-# Shared code from the common python file
+# Shared code, imported (not copied) so every model does these steps the same way
 from common import CONFIG, FeatureBuilder, best_threshold, load_data, resolve, split_data
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
-#Settings (all tunable values live in config.yaml, not inside the code below)
+# %% 2. Settings (all tunable values live in config.yaml, not inside the code below)
 RF_CFG = CONFIG["random_forest"]            # this model's section of config.yaml
 RANDOM_STATE = CONFIG["random_state"]       # same seed as the other models -> same train/test rows
 TARGET = CONFIG["data"]["target"]
@@ -51,6 +56,7 @@ DATA_PATH = CONFIG["data"]["path"]
 TABLE_NAME = CONFIG["data"]["table"]
 USE_CALENDAR_FEATURES = RF_CFG["calendar_features"]   # True adds hour and weekday from `timestamp`
 MODEL_PATH = resolve(RF_CFG["model_path"])
+PLOT_PATH = MODEL_PATH.with_name("random_forest_results.png")   # saved next to the model
 
 RF_PARAMS = {**RF_CFG["params"], "random_state": RANDOM_STATE}  # fixed settings, not tuned
 PARAM_SPACE = RF_CFG["param_space"]         # searched by RandomizedSearchCV
@@ -59,7 +65,7 @@ THRESHOLD_BETA = CONFIG["threshold_beta"]   # F-beta used to choose the alert th
                                             # (1.0 = F1, 2.0 = recall counts twice as much)
 
 
-#The model: tune -> choose threshold -> fit -> evaluate -> save
+# %% 3. The model: tune -> choose threshold -> fit -> evaluate -> save
 class RandomForestMaintenanceModel:
     """Random Forest alert model for predicting ``maintenance_required``."""
 
@@ -172,6 +178,43 @@ class RandomForestMaintenanceModel:
                               "std": result.importances_std})
                 .sort_values("importance", ascending=False).reset_index(drop=True))
 
+    def save_plots(self, df: pd.DataFrame, y, importance: pd.DataFrame, path=PLOT_PATH) -> Path:
+        """Save one PNG: feature importance (left) and the precision-recall curve (right).
+
+        ``importance`` is the table returned by ``feature_importance``. The red dot on the
+        curve is the alert threshold the model actually uses.
+        """
+        proba = self.predict_proba(df)
+        precision, recall, _ = precision_recall_curve(y, proba)
+        pred = (proba >= self.threshold_).astype(int)
+
+        fig, (ax_imp, ax_pr) = plt.subplots(1, 2, figsize=(13, 4.8))
+
+        # Left: which columns matter (a bigger drop in PR-AUC when shuffled = more important)
+        ranked = importance.sort_values("importance")
+        ax_imp.barh(ranked["feature"], ranked["importance"], xerr=ranked["std"], color="#4C78A8")
+        ax_imp.set_xlabel("drop in PR-AUC when the column is shuffled")
+        ax_imp.set_title("Random Forest: which sensors matter?")
+
+        # Right: the trade-off between catching cases (recall) and false alarms (precision)
+        ax_pr.plot(recall, precision, color="#4C78A8",
+                   label=f"model (PR-AUC = {average_precision_score(y, proba):.3f})")
+        ax_pr.axhline(float(np.mean(y)), color="grey", ls="--", label="random guessing")
+        ax_pr.scatter([recall_score(y, pred)], [precision_score(y, pred, zero_division=0)],
+                      color="#E45756", zorder=3, label=f"alert threshold = {self.threshold_:.2f}")
+        ax_pr.set_xlabel("recall (share of real cases caught)")
+        ax_pr.set_ylabel("precision (share of alerts that were right)")
+        ax_pr.set_title("Random Forest: precision vs recall (test set)")
+        ax_pr.set_ylim(0, 1.05)
+        ax_pr.legend(loc="lower left")
+
+        fig.tight_layout()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        return path
+
     # ---- persistence ----------------------------------------------------- #
     def save(self, path=MODEL_PATH) -> Path:
         path = Path(path)
@@ -188,15 +231,18 @@ class RandomForestMaintenanceModel:
             setattr(main, "RandomForestMaintenanceModel", RandomForestMaintenanceModel)
         return joblib.load(path)
 
-# ## Run the pipeline(run when file is executed)
 
-# Load the data
+# %% [markdown]
+# ## Run the pipeline
+# The cells below only execute when this file is run directly (not when it is imported).
+
+# %% 4. Load the data
 if __name__ == "__main__":
     df = load_data(DATA_PATH, TABLE_NAME)
     print(f"{df.shape[0]:,} rows x {df.shape[1]} columns")
     print(f"Positive rate: {df[TARGET].mean():.3f}")
 
-# Stratified train/test split
+# %% 5. Stratified train/test split
 if __name__ == "__main__":
     input_cols = SENSOR_FEATURES + (["timestamp"] if USE_CALENDAR_FEATURES else [])
     # common.split_data: same rows, seed, size and stratification as the other models
@@ -204,21 +250,25 @@ if __name__ == "__main__":
     print(f"Train {len(X_train):,} rows | test {len(X_test):,} rows | "
           f"positive rate train {y_train.mean():.3f}, test {y_test.mean():.3f}")
 
-# Train: tune hyper-parameters, choose the alert threshold, fit
+# %% 6. Train: tune hyper-parameters, choose the alert threshold, fit
 if __name__ == "__main__":
     model = RandomForestMaintenanceModel(calendar_features=USE_CALENDAR_FEATURES)
     model.fit(X_train, y_train)
 
-# Evaluate on the held-out test set
+# %% 7. Evaluate on the held-out test set
 if __name__ == "__main__":
     metrics = model.evaluate(X_test, y_test)
     print(pd.Series(metrics).round(4).to_string())
 
-# Which features matter? (permutation importance)
+# %% 8. Which features matter? (permutation importance)
 if __name__ == "__main__":
     importance = model.feature_importance(X_test, y_test)
     print(importance.round(4).to_string(index=False))
 
-# Save the model
+# %% 9. Plot the results (saved as a PNG next to the model)
+if __name__ == "__main__":
+    print(f"Plots saved to {model.save_plots(X_test, y_test, importance)}")
+
+# %% 10. Save the model
 if __name__ == "__main__":
     print(f"Model saved to {model.save()}")
