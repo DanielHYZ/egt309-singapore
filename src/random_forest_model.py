@@ -31,15 +31,14 @@ from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
-from sklearn.metrics import (average_precision_score, classification_report,
-                             confusion_matrix, f1_score, precision_recall_curve,
-                             precision_score, recall_score, roc_auc_score)
-from sklearn.model_selection import (RandomizedSearchCV, StratifiedKFold,
-                                     cross_val_predict, train_test_split)
+from sklearn.metrics import (average_precision_score, precision_recall_curve,
+                             precision_score, recall_score)
+from sklearn.model_selection import RandomizedSearchCV, cross_val_predict, train_test_split
 from sklearn.pipeline import Pipeline
 
 # Shared code, imported (not copied) so every model does these steps the same way
-from common import CONFIG, FeatureBuilder, best_threshold, load_data, resolve, split_data
+from common import (CONFIG, FeatureBuilder, best_threshold, compute_metrics,
+                    load_data, make_folds, resolve, split_data)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
@@ -70,7 +69,7 @@ class RandomForestMaintenanceModel:
     """Random Forest alert model for predicting ``maintenance_required``."""
 
     def __init__(self, feature_columns: Optional[List[str]] = None,
-                 calendar_features: bool = False, rf_params: Optional[dict] = None,
+                 calendar_features: bool = USE_CALENDAR_FEATURES, rf_params: Optional[dict] = None,
                  param_space: Optional[dict] = None, tuning: Optional[dict] = None,
                  beta: float = THRESHOLD_BETA, random_state: int = RANDOM_STATE):
         self.calendar_features = calendar_features
@@ -123,7 +122,7 @@ class RandomForestMaintenanceModel:
     def fit(self, df: pd.DataFrame, y) -> "RandomForestMaintenanceModel":
         """Train on a DataFrame that contains the feature columns (extra columns are ignored)."""
         X = self._select_columns(df)
-        cv = StratifiedKFold(self.tuning["cv_folds"], shuffle=True, random_state=self.random_state)
+        cv = make_folds({"random_state": self.random_state}, self.tuning["cv_folds"])
         pipeline = self._build_pipeline()
 
         self._tune(pipeline, X, y, cv)
@@ -148,22 +147,7 @@ class RandomForestMaintenanceModel:
 
     def evaluate(self, df: pd.DataFrame, y) -> Dict[str, float]:
         """ROC-AUC and PR-AUC (threshold-free) plus precision/recall/F1 at the tuned threshold."""
-        proba = self.predict_proba(df)
-        pred = (proba >= self.threshold_).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
-        metrics = {
-            "roc_auc": roc_auc_score(y, proba),
-            "pr_auc": average_precision_score(y, proba),
-            "precision": precision_score(y, pred, zero_division=0),
-            "recall": recall_score(y, pred, zero_division=0),
-            "f1": f1_score(y, pred, zero_division=0),
-            "threshold": self.threshold_,
-            "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
-        }
-        logger.info("\n%s", classification_report(y, pred, target_names=["no maintenance",
-                                                                          "maintenance"],
-                                                   zero_division=0))
-        return metrics
+        return compute_metrics(y, self.predict_proba(df), self.threshold_)
 
     def feature_importance(self, df: pd.DataFrame, y, n_repeats: int = 5,
                            sample_size: int = 10_000) -> pd.DataFrame:

@@ -136,7 +136,7 @@ class GradientBoostingMaintenanceModel:
         """
         X = X[SENSOR_FEATURES]
         # Stratified folds keep the ~20% positive rate in every fold (same folds as the others)
-        cv = make_folds(CONFIG, self.tuning["cv_folds"])
+        cv = make_folds({"random_state": self.random_state}, self.tuning["cv_folds"])
         search = RandomizedSearchCV(
             self._build_pipeline(),
             # "model__" prefix = "this setting belongs to the pipeline step named model"

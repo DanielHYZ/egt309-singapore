@@ -14,7 +14,7 @@ Members: Daniel <full name>, Brendan <full name>, Jayden <full name>
 | src/decision_tree_model.py | Jayden |
 | src/gradient_boosting_model.py | Daniel |
 | src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Daniel |
-| config.yaml (shared settings, plus one section per model) | Daniel, Brendan, Jayden |
+| config.yaml (shared settings and Gradient Boosting by Daniel, Random Forest by Brendan, Decision Tree by Jayden) | Daniel, Brendan, Jayden |
 | Dockerfile, docker-compose.yaml, run.sh, .gitignore, .gitattributes (development environment and pipeline) | Daniel |
 | Project folder structure | Jayden |
 
@@ -68,24 +68,27 @@ Inputs: the five sensors (`temperature`, `vibration`, `humidity`, `pressure`, `e
 - Missing `temperature` filled with the median learned from the training data only (random forest, decision tree). Gradient boosting handles missing values natively, so it skips this step.
 
 ## Models and tuning
-All models use `class_weight="balanced"` for the 80/20 imbalance.
+All models use class weighting for the 80/20 imbalance.
 
 **Gradient boosting** (`HistGradientBoostingClassifier`): builds trees one after another, each correcting the previous ones' mistakes, so it mainly reduces bias; strong on tabular data and handles missing temperature natively. Tuned with RandomizedSearchCV (10 combinations, 3-fold stratified CV, scored on PR-AUC) over `learning_rate`, `max_depth`, `max_iter` and `min_samples_leaf`. Early stopping halted at about 126 trees, so a `max_iter` above that has no effect. The alert threshold is chosen to maximise F1 on out-of-fold training predictions, never on the test set.
 
 **Random forest** (`RandomForestClassifier`): builds 200 decision trees, each trained on a random resample of the rows and allowed to consider only a random share of the columns at every split, then averages their votes. Averaging many different trees mainly reduces variance (overfitting), which is the weakness of a single decision tree. We chose it because the EDA shows the maintenance signal is threshold-like (for example, every reading above 90 °C is an anomaly), which trees capture without any scaling; because it tolerates the columns that carry no signal (`humidity`, `pressure` and `energy_consumption` are not linked to the target); and because it gives feature importance, which the problem statement asks for. It uses `class_weight="balanced_subsample"` for the 80/20 imbalance. Tuned with RandomizedSearchCV (8 combinations, 3-fold stratified CV, scored on PR-AUC, run on a stratified 30,000-row sample for speed) over `max_depth`, `min_samples_leaf` and `max_features`; `n_estimators` is fixed at 200. The search picked shallow, heavily regularised trees (`max_depth` 6, `min_samples_leaf` 50, `max_features` 0.6; CV PR-AUC 0.615), which suggests deeper trees would mostly memorise noise from the uninformative sensors. The alert threshold (0.508) is chosen to maximise F1 on out-of-fold training predictions, never on the test set. Permutation importance on the test set (drop in PR-AUC when a column is shuffled) shows that `temperature` (0.369) and `vibration` (0.113) carry almost all the signal; `humidity` (0.003), `energy_consumption` (0.001) and `pressure` (about 0) add nothing.
 
-**Decision tree:** <to be added by Jayden>
+**Decision tree** (`DecisionTreeClassifier`): learns a single set of if–then rules from the five sensor readings and the missing-temperature flag. Each split compares a feature with a threshold, which lets the tree capture patterns such as maintenance risk rising above a particular temperature or vibration level. The tree diagram makes those rules easy to inspect. The model uses balanced class weights and median imputation fitted within the training folds.
+
+RandomizedSearchCV tests eight combinations with three stratified folds, using average precision to select the best model. The search varies the split criterion, maximum depth, minimum samples per split and leaf, and pruning strength (`ccp_alpha`). The selected tree uses entropy, a maximum depth of 10, at least five samples per split and two per leaf, and `ccp_alpha=0.0001` (CV PR-AUC 0.587). The alert threshold maximises F1 on out-of-fold training predictions. The held-out set is used for final evaluation.
 
 ## Evaluation metrics
 - **PR-AUC (average precision)** is the main score for comparing models: it does not depend on the alert threshold and suits imbalanced data (random guessing scores about 0.20).
 - **Recall** on the maintenance class matters most for an alert system: a missed machine means unplanned downtime, while a false alarm only costs an unnecessary check. Precision and F1 are reported alongside it.
 
 ## Results
-Scores on the held-out test set: 20,000 rows (20%, stratified) set aside by `split_data` in `src/common.py`, seed 42 from `config.yaml`. Precision, recall and F1 are for the maintenance class at each model's tuned alert threshold.
-Random forest and decision tree: <to be filled in by Brendan and Jayden from the same split>
+The test set contains 20,000 readings from the stratified split in `src/common.py`, using seed 42 from `config.yaml`. An alert is raised when the model's maintenance score reaches its tuned threshold. Accuracy uses all test readings, and precision, recall and F1 describe the maintenance class. PR-AUC and ROC-AUC use the scores across thresholds.
 
-| Model | PR-AUC | Recall | Precision | F1 |
-|---|---|---|---|---|
-| Random forest | 0.575 | 0.400 | 1.00 | 0.571 |
-| Decision tree | | | | |
-| Gradient boosting | 0.606 | 0.398 | 0.989 | 0.567 |
+| Model | Accuracy | PR-AUC | ROC-AUC | Recall | Precision | F1 | Alert threshold |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Random forest | 0.8817 | 0.6105 | 0.7221 | 0.4006 | 0.9962 | 0.5714 | 0.5083 |
+| Decision tree | 0.8818 | 0.5749 | 0.7213 | 0.3998 | 1.0000 | 0.5713 | 0.9607 |
+| Gradient boosting | 0.8805 | 0.6064 | 0.7147 | 0.3978 | 0.9886 | 0.5673 | 0.6861 |
+
+At its tuned threshold of 0.961, the Decision Tree caught 1,575 of 3,939 maintenance cases, missed 2,364, and raised zero false alarms on the test set. Shuffling `temperature` dropped PR-AUC by 0.333, and shuffling `vibration` dropped it by 0.151. Shuffling each of the other sensors changed PR-AUC by less than 0.002.

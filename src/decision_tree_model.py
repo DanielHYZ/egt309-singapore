@@ -3,7 +3,7 @@
 The class-based interface mirrors the team's Random Forest and Gradient
 Boosting models: fit -> predict/evaluate -> feature_importance.
 
-Input: data/proj_machine_readings.csv (the original sensor readings).
+Input: config.yaml -> data.path -> data/proj_machine_readings.csv (default).
 Preprocessing: use the team's existing FeatureBuilder (absolute vibration,
 missing-temperature flag) and median imputation fitted on training folds.
 Derived columns that may leak the target are deliberately excluded.
@@ -14,14 +14,18 @@ From the repository root (VS Code terminal):
 For a quick smoke test:
     python src/decision_tree_model.py --max-rows 2000 --n-iter 2
 
-The model is NOT serialized: no joblib.dump or .pkl file is generated.
-CSV summaries and PNG visualizations are written to saved_model/.
+Configuration is loaded via the same common.py helper used by the team.
+The fitted pipeline and decision threshold are saved to a .joblib file.
+CSV summaries and PNG visualizations are also written to saved_model/.
 """
 
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+
+import joblib
 
 import matplotlib
 matplotlib.use("Agg")  # Generate PNG images even without an open desktop window.
@@ -31,36 +35,23 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
-from sklearn.metrics import (
-    accuracy_score,
-    average_precision_score,
-    classification_report,
-    confusion_matrix,
-    ConfusionMatrixDisplay,
-    f1_score,
-    precision_recall_curve,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-)
+from sklearn.metrics import accuracy_score, classification_report, ConfusionMatrixDisplay
 from sklearn.model_selection import (
     RandomizedSearchCV,
-    StratifiedKFold,
     cross_val_predict,
-    train_test_split,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 
-# Keep this script self-contained: unlike Random Forest, it does not need
-# joblib. When building the final shared pipeline, move this class into a
-# common preprocessing module and import it from all three models.
-class FeatureBuilder(BaseEstimator, TransformerMixin):
-    """Apply the same stateless cleaning rules used in the team's EDA.
+# Make custom sklearn transformers importable across Python processes. This is
+# necessary for loading a joblib model saved when this file runs as a script.
+PROJECT_ROOT = (Path(__file__).resolve().parent.parent if
+                Path(__file__).resolve().parent.name == "src" else Path(__file__).resolve().parent)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-    Vibration sign errors are corrected with absolute values. A missing
-    temperature indicator records which readings need median imputation.
-    """
+class FeatureBuilder(BaseEstimator, TransformerMixin):
+    """Compatibility transformer for previously saved Decision Tree pipelines."""
 
     def fit(self, X, y=None):
         """Return self; there are no parameters to learn from the data."""
@@ -74,30 +65,18 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         return X
 
 
-def load_data(path: Path) -> pd.DataFrame:
-    """Load the original CSV; preprocessing happens inside CV training folds."""
-    return pd.read_csv(path)
+from src.common import (
+    FeatureBuilder as SharedFeatureBuilder,
+    best_threshold, compute_metrics, load_config, load_data, make_folds,
+    resolve as repo_path, split_data,
+)
 
 
-RANDOM_STATE = 42
-TARGET = "maintenance_required"
-SENSOR_FEATURES = ["temperature", "vibration", "humidity", "pressure", "energy_consumption"]
-TEST_SIZE = 0.2
-PROJECT_ROOT = Path(__file__).resolve().parent.parent if Path(__file__).resolve().parent.name == "src" else Path(__file__).resolve().parent
-DATA_PATH = PROJECT_ROOT / "data" / "proj_machine_readings.csv"
-OUTPUT_DIR = PROJECT_ROOT / "saved_model"
-
-# Keep settings in one place; a future shared config can replace these values.
-DT_PARAMS = {"class_weight": "balanced", "random_state": RANDOM_STATE}
-PARAM_SPACE = {
-    "criterion": ["gini", "entropy"],
-    "max_depth": [4, 6, 10, 16, None],
-    "min_samples_split": [2, 5, 10, 20],
-    "min_samples_leaf": [1, 2, 5, 20],
-    "ccp_alpha": [0.0, 0.0001, 0.001],
-}
-TUNING = {"n_iter": 8, "cv_folds": 3, "scoring": "average_precision"}
-THRESHOLD_BETA = 1.0
+# Joblib must be able to import this class by a stable Python module name.
+# Both `python src/decision_tree_model.py` and `python -m src.decision_tree_model` work.
+FeatureBuilder.__module__ = "src.decision_tree_model" if Path(__file__).resolve().parent.name == "src" else "decision_tree_model"
+if __name__ == "__main__":
+    sys.modules.setdefault(FeatureBuilder.__module__, sys.modules[__name__])
 
 
 class DecisionTreeMaintenanceModel:
@@ -112,6 +91,8 @@ class DecisionTreeMaintenanceModel:
         tuning: Search configuration (n_iter, cv_folds, scoring).
         beta: F-beta preference when selecting an alert threshold; 1 means F1.
         random_state: Seed used for tuning and cross-validation.
+        feature_columns: Input sensor column names from config.yaml.
+        config: Optional shared settings dictionary for pipeline integration.
 
     Attributes:
         pipeline_: Fitted cleaning + Decision Tree pipeline, or None before fit.
@@ -121,12 +102,18 @@ class DecisionTreeMaintenanceModel:
     """
 
     def __init__(self, dt_params=None, param_space=None, tuning=None,
-                 beta: float = THRESHOLD_BETA, random_state: int = RANDOM_STATE):
-        self.dt_params = dict(DT_PARAMS if dt_params is None else dt_params)
-        self.param_space = dict(PARAM_SPACE if param_space is None else param_space)
-        self.tuning = dict(TUNING if tuning is None else tuning)
-        self.beta = beta
-        self.random_state = random_state
+                 beta=None, random_state=None, feature_columns=None, config=None):
+        # Read team-wide settings through common.py, or accept pipeline-provided config.
+        config = load_config() if config is None else config
+        self.config = config
+        section = config["decision_tree"]
+        self.random_state = int(config["random_state"] if random_state is None else random_state)
+        self.beta = float(config.get("threshold_beta", 1.0) if beta is None else beta)
+        self.feature_columns = list(config["data"]["sensors"] if feature_columns is None else feature_columns)
+        self.dt_params = dict(section.get("params", {}) if dt_params is None else dt_params)
+        self.dt_params.setdefault("random_state", self.random_state)
+        self.param_space = dict(section["param_space"] if param_space is None else param_space)
+        self.tuning = dict(section["tuning"] if tuning is None else tuning)
         self.pipeline_: Pipeline | None = None
         self.best_params_: dict = {}
         self.cv_score_: float | None = None
@@ -140,30 +127,10 @@ class DecisionTreeMaintenanceModel:
         This prevents using validation/test medians during model training.
         """
         return Pipeline([
-            ("features", FeatureBuilder()),
+            ("features", SharedFeatureBuilder()),
             ("impute", SimpleImputer(strategy="median")),
             ("model", DecisionTreeClassifier(**self.dt_params)),
         ])
-
-    def _choose_threshold(self, y_true, probabilities: np.ndarray) -> float:
-        """Choose the probability cut-off maximizing F-beta on training folds.
-
-        Args:
-            y_true: Actual maintenance labels from out-of-fold predictions.
-            probabilities: Their predicted probabilities of maintenance (class 1).
-
-        Returns:
-            The selected probability threshold between 0 and 1.
-        """
-        precision, recall, thresholds = precision_recall_curve(y_true, probabilities)
-        if not len(thresholds):
-            return 0.5
-        p, r = precision[:-1], recall[:-1]
-        beta_squared = self.beta ** 2
-        denominator = beta_squared * p + r
-        score = np.divide((1 + beta_squared) * p * r, denominator,
-                          out=np.zeros_like(p), where=denominator > 0)
-        return float(thresholds[np.argmax(score)])
 
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "DecisionTreeMaintenanceModel":
         """Tune the tree and fit it using training data ONLY.
@@ -180,9 +147,8 @@ class DecisionTreeMaintenanceModel:
             cross-validation and average precision (PR-AUC). A separate set of
             out-of-fold training predictions selects the alert threshold.
         """
-        X = X[SENSOR_FEATURES]
-        cv = StratifiedKFold(n_splits=self.tuning["cv_folds"],
-                             shuffle=True, random_state=self.random_state)
+        X = X[self.feature_columns]
+        cv = make_folds({"random_state": self.random_state}, self.tuning["cv_folds"])
         base = self._build_pipeline()
         space = {f"model__{key}": values for key, values in self.param_space.items()}
         available = int(np.prod([len(v) for v in space.values()]))
@@ -200,14 +166,14 @@ class DecisionTreeMaintenanceModel:
         # Out-of-fold probabilities do not use the held-out final test set.
         out_of_fold = cross_val_predict(clone(self.pipeline_), X, y, cv=cv,
                                         method="predict_proba", n_jobs=-1)[:, 1]
-        self.threshold_ = self._choose_threshold(y, out_of_fold)
+        self.threshold_ = best_threshold(y, out_of_fold, self.beta)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         """Return the predicted probability of maintenance for each reading."""
         if self.pipeline_ is None:
             raise RuntimeError("Train the model with fit() before predicting.")
-        return self.pipeline_.predict_proba(X[SENSOR_FEATURES])[:, 1]
+        return self.pipeline_.predict_proba(X[self.feature_columns])[:, 1]
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         """Return 0/1 maintenance alerts using the tuned probability threshold."""
@@ -225,20 +191,13 @@ class DecisionTreeMaintenanceModel:
         """
         probability = self.predict_proba(X)
         prediction = (probability >= self.threshold_).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y, prediction, labels=[0, 1]).ravel()
         print("\nClassification report:\n" + classification_report(
             y, prediction, labels=[0, 1], target_names=["no maintenance", "maintenance"],
             zero_division=0,
         ))
         return {
             "accuracy": accuracy_score(y, prediction),
-            "precision": precision_score(y, prediction, zero_division=0),
-            "recall": recall_score(y, prediction, zero_division=0),
-            "f1": f1_score(y, prediction, zero_division=0),
-            "pr_auc": average_precision_score(y, probability),
-            "roc_auc": roc_auc_score(y, probability),
-            "threshold": self.threshold_,
-            "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+            **compute_metrics(y, probability, self.threshold_),
         }
 
     def feature_importance(self, X: pd.DataFrame, y: pd.Series,
@@ -256,29 +215,33 @@ class DecisionTreeMaintenanceModel:
         """
         if self.pipeline_ is None:
             raise RuntimeError("Fit the model first.")
-        X = X[SENSOR_FEATURES]
+        X = X[self.feature_columns]
         if len(X) > sample_size:
             X = X.sample(n=sample_size, random_state=self.random_state)
             y = y.loc[X.index]
         scores = permutation_importance(self.pipeline_, X, y,
                                         scoring="average_precision", n_repeats=n_repeats,
                                         random_state=self.random_state)
-        return pd.DataFrame({"feature": SENSOR_FEATURES,
+        return pd.DataFrame({"feature": self.feature_columns,
                              "importance": scores.importances_mean,
                              "std": scores.importances_std}).sort_values(
                                  "importance", ascending=False, ignore_index=True)
 
     def save_results(self, X_test: pd.DataFrame, y_test: pd.Series,
-                     metrics: dict, output_dir: Path = OUTPUT_DIR) -> None:
-        """Save evaluation CSVs and PNG graphs, but NOT a serialized model.
+                     metrics: dict, output_dir: Path | None = None,
+                     model_path: Path | None = None) -> None:
+        """Save fitted pipeline, learned threshold, CSV summaries and PNG graphs.
 
         Files:
             decision_tree_metrics.csv, decision_tree_feature_importance.csv,
-            decision_tree_confusion_matrix.png, decision_tree_structure.png.
+            decision_tree_confusion_matrix.png, decision_tree_structure.png,
+            decision_tree.joblib (the pipeline and chosen threshold).
         """
         if self.pipeline_ is None:
             raise RuntimeError("Fit the model first.")
-        output_dir = Path(output_dir)
+        section = self.config["decision_tree"]
+        output_dir = repo_path(output_dir or section.get("output_dir", "saved_model"))
+        model_path = repo_path(model_path or section["model_path"])
         output_dir.mkdir(parents=True, exist_ok=True)
         pd.DataFrame([metrics]).to_csv(output_dir / "decision_tree_metrics.csv", index=False)
         importance = self.feature_importance(X_test, y_test)
@@ -294,7 +257,7 @@ class DecisionTreeMaintenanceModel:
         plt.close(fig)
 
         fig, ax = plt.subplots(figsize=(18, 8))
-        plotted_features = SENSOR_FEATURES + ["temperature_missing"]
+        plotted_features = self.feature_columns + ["temperature_missing"]
         plot_tree(self.pipeline_.named_steps["model"], max_depth=3,
                   feature_names=plotted_features, class_names=["No", "Yes"],
                   filled=True, rounded=True, fontsize=8, ax=ax)
@@ -302,7 +265,12 @@ class DecisionTreeMaintenanceModel:
         fig.tight_layout()
         fig.savefig(output_dir / "decision_tree_structure.png", dpi=150)
         plt.close(fig)
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump({"pipeline": self.pipeline_,
+                     "threshold": self.threshold_,
+                     "feature_columns": self.feature_columns}, model_path)
         print(f"\nCSV metrics and PNG charts saved to: {output_dir}")
+        print(f"Fitted Decision Tree and threshold saved to: {model_path}")
 
 
 def main() -> None:
@@ -312,33 +280,45 @@ def main() -> None:
     import ``DecisionTreeMaintenanceModel`` without immediately training it.
     """
     parser = argparse.ArgumentParser(description="EGT309 Decision Tree model")
-    parser.add_argument("--data", type=Path, default=DATA_PATH, help="Input CSV path")
+    parser.add_argument("--data", type=Path, default=None, help="Override CSV or SQLite input path")
     parser.add_argument("--max-rows", type=int, default=None,
                         help="Use only the first N rows for quick testing")
-    parser.add_argument("--n-iter", type=int, default=TUNING["n_iter"],
-                        help="Number of random hyperparameter combinations")
+    parser.add_argument("--n-iter", type=int, default=None,
+                        help="Override number of tuning combinations")
     parser.add_argument("--no-save-results", action="store_true",
-                        help="Only print results, do not generate CSV/PNG files")
+                        help="Only print results; do not write joblib, CSV or PNG")
     args = parser.parse_args()
 
-    df = load_data(args.data)
+    config = load_config()
+    if "decision_tree" not in config:
+        raise ValueError("Missing decision_tree section in config.yaml")
+    data_cfg = config["data"]
+    sensors = list(data_cfg["sensors"])
+    target = data_cfg["target"]
+    source = repo_path(args.data if args.data is not None else data_cfg["path"])
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"Configured dataset not found: {source}\n"
+            "Check data.path in the repository-root config.yaml."
+        )
+    df = load_data(source, data_cfg.get("table", "machine_readings"))
     if args.max_rows is not None:
         if args.max_rows < 50:
             parser.error("--max-rows must be at least 50")
         df = df.head(args.max_rows).copy()
-    missing = [c for c in [TARGET, *SENSOR_FEATURES] if c not in df]
+    missing = [c for c in [target, *sensors] if c not in df]
     if missing:
         raise ValueError(f"Dataset missing columns: {missing}")
-    if not df[TARGET].isin([0, 1]).all():
+    if not df[target].isin([0, 1]).all():
         raise ValueError("Target must contain only 0 and 1")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        df[SENSOR_FEATURES], df[TARGET], test_size=TEST_SIZE,
-        stratify=df[TARGET], random_state=RANDOM_STATE,
-    )
-    print(f"Loaded {len(df):,} observations from {args.data}")
+    X_train, X_test, y_train, y_test = split_data(df, config)
+    print(f"Loaded {len(df):,} observations from {source}")
     print(f"Train: {len(X_train):,} | Test: {len(X_test):,}")
-    model = DecisionTreeMaintenanceModel(tuning={**TUNING, "n_iter": args.n_iter})
+    settings = dict(config["decision_tree"]["tuning"])
+    if args.n_iter is not None:
+        settings["n_iter"] = args.n_iter
+    model = DecisionTreeMaintenanceModel(tuning=settings, config=config)
     model.fit(X_train, y_train)
     print(f"\nBest hyperparameters: {model.best_params_}")
     print(f"CV PR-AUC: {model.cv_score_:.4f}")

@@ -47,4 +47,24 @@ random_forest:
     scoring: average_precision  # PR-AUC: suits imbalanced data, threshold-free
     sample_size: 30000          # tune on a stratified subsample for speed (null = all rows)
 
-# decision_tree: section goes here when that file switches to common.py
+
+decision_tree:
+  model_path: saved_model/decision_tree.joblib  # where the trained Decision Tree model is saved
+  output_dir: saved_model                       # folder for graphs, metrics and feature importance
+
+  params:                          # fixed settings, not tuned (random_state is shared above)
+    class_weight: balanced          # gives more importance to the minority maintenance class
+
+  param_space:                      # hyperparameter combinations searched by RandomizedSearchCV
+    criterion: [gini, entropy]      # method used to measure how well each split separates classes
+    max_depth: [4, 6, 10, 16, null] # maximum tree depth; null means no depth limit
+    min_samples_split: [2, 5, 10, 20] # minimum samples required to split an internal node
+    min_samples_leaf: [1, 2, 5, 20]   # minimum samples required in each leaf node
+    ccp_alpha: [0.0, 0.0001, 0.001]   # pruning strength; higher values produce simpler trees
+
+  tuning:
+    n_iter: 8                     # number of random hyperparameter combinations to test
+    cv_folds: 3                   # number of cross-validation folds per combination
+    scoring: average_precision   # PR-AUC: useful for imbalanced maintenance predictions
+
+
