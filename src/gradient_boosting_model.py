@@ -11,8 +11,10 @@ What this file does
 6. Evaluates the tuned model on the untouched test set.
 7. Saves the fitted pipeline and its threshold to ``saved_model/gradient_boosting.joblib``.
 
-Design choices (kept the same as random_forest_model.py so the models compare fairly)
-------------------------------------------------------------------------------------
+Design choices (kept the same as the other models so they compare fairly)
+-------------------------------------------------------------------------
+* Shared code: loading, cleaning, the train/test split, the CV folds, the alert threshold
+  and the metrics all come from common.py, so every model does them the same way.
 * Inputs: the five sensor readings only. The derived columns (machine_status, anomaly_flag,
   failure_type, predicted_remaining_life, downtime_risk) reproduce the target, so they leak it.
 * Cleaning: ``FeatureBuilder`` takes abs(vibration) (negative values are sign flips) and adds a
@@ -35,52 +37,29 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import (average_precision_score, classification_report,
-                             confusion_matrix, f1_score, precision_recall_curve,
-                             precision_score, recall_score, roc_auc_score)
-from sklearn.model_selection import (RandomizedSearchCV, StratifiedKFold,
-                                     cross_val_predict, train_test_split)
+from sklearn.model_selection import RandomizedSearchCV, cross_val_predict
 from sklearn.pipeline import Pipeline
 
-# Shared cleaning step and data loader, imported (not copied) so the code is not repeated
-from random_forest_model import FeatureBuilder, load_data
+# Shared code, imported (not copied) so every model does these steps the same way
+from common import (CONFIG, FeatureBuilder, best_threshold, compute_metrics, load_data,
+                    make_folds, resolve, split_data)
 
 # Log messages show the time and level, e.g. "13:45:02 INFO Best params: ..."
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
-# %% 2. Settings (all tunable values live here, not inside the code below)
-RANDOM_STATE = 69                   # same seed as the other models -> same train/test rows
-TARGET = "maintenance_required"     # 0 = no maintenance needed, 1 = maintenance needed
-SENSOR_FEATURES = ["temperature", "vibration", "humidity", "pressure", "energy_consumption"]
-DATA_PATH = "data/proj_machine_readings.csv"
-TEST_SIZE = 0.2                     # 20% of rows held back for the final test
-MODEL_PATH = Path("saved_model/gradient_boosting.joblib")
+# %% 2. Settings (all tunable values live in config.yaml, not inside the code below)
+GB_CFG = CONFIG["gradient_boosting"]        # this model's section of config.yaml
+RANDOM_STATE = CONFIG["random_state"]       # same seed as the other models -> same train/test rows
+SENSOR_FEATURES = CONFIG["data"]["sensors"]
+MODEL_PATH = resolve(GB_CFG["model_path"])
 
-GB_PARAMS = {                       # fixed settings, not tuned
-    "class_weight": "balanced",     # handles the 80/20 imbalance
-    "early_stopping": True,         # stop adding trees when the validation score stops improving
-    "random_state": RANDOM_STATE,
-}
-PARAM_SPACE = {                     # searched by RandomizedSearchCV
-    #   learning_rate    : how big a step each new tree takes (small = slower but safer)
-    #   max_depth        : how deep each tree may grow (None = no limit)
-    #   max_iter         : how many trees to build, one after another
-    #   min_samples_leaf : fewest rows allowed in a leaf (bigger = less overfitting)
-    "learning_rate": [0.03, 0.05, 0.1, 0.2],
-    "max_depth": [3, 5, 8, None],
-    "max_iter": [100, 200, 300, 500],  # an upper limit: early stopping may stop sooner
-    "min_samples_leaf": [10, 20, 50, 100],
-}
-TUNING = {
-    "n_iter": 10,                   # number of random combinations to try
-    "cv_folds": 3,                  # cross-validation folds per combination
-    "scoring": "average_precision", # PR-AUC: suits imbalanced data, threshold-free
-}
-THRESHOLD_BETA = 1.0                # F-beta used to choose the alert threshold:
-                                    # 1.0 = precision and recall equally important (F1),
-                                    # 2.0 = recall counts twice as much (F2)
+GB_PARAMS = {**GB_CFG["params"], "random_state": RANDOM_STATE}  # fixed settings, not tuned
+PARAM_SPACE = GB_CFG["param_space"]         # searched by RandomizedSearchCV
+TUNING = GB_CFG["tuning"]                   # n_iter, cv_folds, scoring
+THRESHOLD_BETA = CONFIG["threshold_beta"]   # F-beta used to choose the alert threshold
+                                            # (1.0 = F1, 2.0 = recall counts twice as much)
 
 
 # %% 3. The model
@@ -141,22 +120,6 @@ class GradientBoostingMaintenanceModel:
             ("model", HistGradientBoostingClassifier(**self.gb_params)),
         ])
 
-    def _best_threshold(self, y_true, proba) -> float:
-        """
-        Return the probability cut-off that maximises F-beta.
-
-        precision_recall_curve tries every possible cut-off and gives the precision and
-        recall at each one; we compute F-beta for all of them and keep the best.
-        """
-        precision, recall, thresholds = precision_recall_curve(y_true, proba)
-        # The last precision/recall pair has no threshold attached, so drop it
-        p, r = precision[:-1], recall[:-1]
-        b2 = self.beta ** 2
-        denom = b2 * p + r
-        # F-beta = (1 + b^2) * P * R / (b^2 * P + R); where the denominator is 0, use 0
-        fbeta = np.divide((1 + b2) * p * r, denom, out=np.zeros_like(denom), where=denom > 0)
-        return float(thresholds[int(np.argmax(fbeta))])
-
     def fit(self, X: pd.DataFrame, y) -> "GradientBoostingMaintenanceModel":
         """
         Tune the hyper-parameters with random search on the training data, keep the best,
@@ -172,9 +135,8 @@ class GradientBoostingMaintenanceModel:
         self, so calls can be chained: ``model = GradientBoostingMaintenanceModel().fit(X, y)``
         """
         X = X[SENSOR_FEATURES]
-        # Stratified folds keep the ~20% positive rate in every fold
-        cv = StratifiedKFold(self.tuning["cv_folds"], shuffle=True,
-                             random_state=self.random_state)
+        # Stratified folds keep the ~20% positive rate in every fold (same folds as the others)
+        cv = make_folds(CONFIG, self.tuning["cv_folds"])
         search = RandomizedSearchCV(
             self._build_pipeline(),
             # "model__" prefix = "this setting belongs to the pipeline step named model"
@@ -192,7 +154,7 @@ class GradientBoostingMaintenanceModel:
         # cross_val_predict trains fresh copies of the best pipeline, one per fold.
         oof_proba = cross_val_predict(self.pipeline_, X, y, cv=cv,
                                       method="predict_proba")[:, 1]
-        self.threshold_ = self._best_threshold(y, oof_proba)
+        self.threshold_ = best_threshold(y, oof_proba, self.beta)
         logger.info("Alert threshold: %.3f (maximises F%g on out-of-fold predictions)",
                     self.threshold_, self.beta)
         return self
@@ -209,28 +171,10 @@ class GradientBoostingMaintenanceModel:
         """
         Score the fitted model on data it has not seen (the test set).
 
-        Returns a dict with:
-        * pr_auc, roc_auc : threshold-free scores from the predicted probabilities
-        * precision, recall, f1 : for the "maintenance" class at the tuned threshold
-        * threshold : the cut-off used
-        * tn, fp, fn, tp : the confusion matrix counts
+        Returns the dict from common.compute_metrics: pr_auc, roc_auc, then precision,
+        recall and f1 at the tuned threshold, the threshold itself and tn, fp, fn, tp.
         """
-        # Probability of class 1 (maintenance needed) for each row
-        proba = self.predict_proba(X)
-        # 0/1 predictions using the tuned cut-off
-        pred = (proba >= self.threshold_).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
-        logger.info("\n%s", classification_report(
-            y, pred, target_names=["no maintenance", "maintenance"], zero_division=0))
-        return {
-            "pr_auc": average_precision_score(y, proba),
-            "roc_auc": roc_auc_score(y, proba),
-            "precision": precision_score(y, pred, zero_division=0),  # alerts that were right
-            "recall": recall_score(y, pred, zero_division=0),        # real cases caught
-            "f1": f1_score(y, pred, zero_division=0),
-            "threshold": self.threshold_,
-            "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
-        }
+        return compute_metrics(y, self.predict_proba(X), self.threshold_)
 
     def save(self, path=MODEL_PATH) -> Path:
         """Save the fitted pipeline together with its threshold, creating the folder if needed."""
@@ -251,11 +195,9 @@ class GradientBoostingMaintenanceModel:
 # %% 4. Run: load -> split -> train -> evaluate -> save
 # Only runs when the file is executed directly, not when it is imported elsewhere
 if __name__ == "__main__":
-    df = load_data(DATA_PATH)
-    # Same split as random_forest_model.py: same rows, seed, size and stratification
-    X_train, X_test, y_train, y_test = train_test_split(
-        df[SENSOR_FEATURES], df[TARGET], test_size=TEST_SIZE,
-        stratify=df[TARGET], random_state=RANDOM_STATE)
+    df = load_data(CONFIG["data"]["path"], CONFIG["data"]["table"])
+    # common.split_data: same rows, seed, size and stratification as the other models
+    X_train, X_test, y_train, y_test = split_data(df, CONFIG)
 
     model = GradientBoostingMaintenanceModel().fit(X_train, y_train)
     print(pd.Series(model.evaluate(X_test, y_test)).round(4).to_string())
