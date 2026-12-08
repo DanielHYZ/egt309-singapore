@@ -13,6 +13,7 @@ Members: Daniel <full name>, Brendan <full name>, Jayden <full name>
 | src/random_forest_model.py | Brendan |
 | src/decision_tree.py | Jayden |
 | src/gradient_boosting_model.py | Daniel |
+| src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Daniel |
 | Dockerfile, .gitignore (development environment) | Daniel |
 | Project folder structure | Jayden |
 
@@ -37,7 +38,8 @@ docker run --rm -v "${PWD}:/app" egt309-dev python src/decision_tree.py --data d
 docker run --rm -v "${PWD}:/app" egt309-dev python src/gradient_boosting_model.py
 ```
 Fitted models and outputs are written to `saved_model/`.
-Settings (hyperparameter grids, seed, threshold) are at the top of each file.
+Settings are in `config.yaml`: the shared ones (data path, seed, test size, alert-threshold beta) and the gradient boosting grid. The random forest and decision tree grids are still at the top of their own files.
+`src/common.py` also holds the code the models share (loading, cleaning, the stratified train/test split, the CV folds, the alert threshold and the metrics), so they are trained and scored on the same rows in the same way.
 `run.sh` (one command for the whole pipeline): to be added (week 8).
 
 ## Key EDA findings
@@ -71,10 +73,11 @@ All models use `class_weight="balanced"` for the 80/20 imbalance.
 - **Recall** on the maintenance class matters most for an alert system: a missed machine means unplanned downtime, while a false alarm only costs an unnecessary check. Precision and F1 are reported alongside it.
 
 ## Results
-<to be filled in once the group agrees on one train/test split and seed>
+Scores on the held-out test set: 20,000 rows (20%, stratified) set aside by `split_data` in `src/common.py`, seed 42 from `config.yaml`. Precision, recall and F1 are for the maintenance class at each model's tuned alert threshold.
+Random forest and decision tree: <to be filled in by Brendan and Jayden from the same split>
 
 | Model | PR-AUC | Recall | Precision | F1 |
 |---|---|---|---|---|
 | Random forest | | | | |
 | Decision tree | | | | |
-| Gradient boosting | | | | |
+| Gradient boosting | 0.606 | 0.398 | 0.989 | 0.567 |
