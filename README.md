@@ -11,10 +11,11 @@ Members: Daniel <full name>, Brendan <full name>, Jayden <full name>
 |---|---|
 | eda.ipynb | Brendan |
 | src/random_forest_model.py | Brendan |
-| src/decision_tree.py | Jayden |
+| src/decision_tree_model.py | Jayden |
 | src/gradient_boosting_model.py | Daniel |
 | src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Daniel |
-| Dockerfile, .gitignore (development environment) | Daniel |
+| config.yaml (shared settings, plus one section per model) | Daniel, Brendan, Jayden |
+| Dockerfile, docker-compose.yaml, run.sh, .gitignore, .gitattributes (development environment and pipeline) | Daniel |
 | Project folder structure | Jayden |
 
 ## Development environment (Docker)
@@ -27,20 +28,27 @@ Open the `http://127.0.0.1:8888/lab?token=...` link printed in the terminal.
 `-v` mounts the project folder into the container, so edits are saved to your own copy.
 (On Mac/Linux/WSL use `"$(pwd):/app"`.)
 
+Or with Docker Compose (`docker-compose.yaml`, same image, port and folder mount):
+```
+docker compose up --build
+```
+This starts JupyterLab. To run the models with Compose, see Running the pipeline below.
+
 ## Data
 `data/proj_machine_readings.csv` is included in the repository: 100,000 readings (one per minute, 50 machines, 1 Jan to 11 Mar 2025), 13 columns.
 
 ## Running the pipeline
-Each model can be run inside the Docker image from the project root. Anything after the image name replaces the default Jupyter command:
+From the project root, with Docker Compose:
 ```
-docker run --rm -v "${PWD}:/app" egt309-dev python src/random_forest_model.py
-docker run --rm -v "${PWD}:/app" egt309-dev python src/decision_tree.py --data data/proj_machine_readings.csv
-docker run --rm -v "${PWD}:/app" egt309-dev python src/gradient_boosting_model.py
+docker compose run --rm pipeline
+docker compose run --rm pipeline python src/gradient_boosting_model.py
 ```
-Fitted models and outputs are written to `saved_model/`.
-Settings are in `config.yaml`: the shared ones (data path, seed, test size, alert-threshold beta) and the gradient boosting grid. The random forest and decision tree grids are still at the top of their own files.
+- The first command runs `run.sh`: all three models, one after another, stopping at the first error. Anyone can reproduce every result with this one command.
+- The second runs just one model (or `random_forest_model.py` / `decision_tree_model.py`). Anything after `pipeline` replaces the default `bash run.sh` command.
+
+Fitted models and outputs are written to `saved_model/` (kept out of git).
+Settings are in `config.yaml`: the shared ones (data path, seed, test size, alert-threshold beta) and one section per model. Gradient boosting reads its section; the random forest section is there, but `random_forest_model.py` still uses the copy at the top of its own file for now, and the decision tree settings are still at the top of `decision_tree_model.py`.
 `src/common.py` also holds the code the models share (loading, cleaning, the stratified train/test split, the CV folds, the alert threshold and the metrics), so they are trained and scored on the same rows in the same way.
-`run.sh` (one command for the whole pipeline): to be added (week 8).
 
 ## Key EDA findings
 - **Target:** 19.7% of readings need maintenance (about 1 in 5), so plain accuracy is misleading.
