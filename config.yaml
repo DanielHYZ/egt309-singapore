@@ -30,4 +30,21 @@ gradient_boosting:
     cv_folds: 3                 # cross-validation folds per combination
     scoring: average_precision  # PR-AUC: suits imbalanced data, threshold-free
 
-# random_forest: and decision_tree: sections go here when those files switch to common.py
+random_forest:
+  model_path: saved_model/random_forest.joblib
+  calendar_features: false      # true adds hour and weekday from `timestamp`
+  params:                       # fixed settings, not tuned (random_state is added from above)
+    n_estimators: 200           # how many trees in the forest
+    class_weight: balanced_subsample   # handles the 80/20 imbalance
+    n_jobs: -1                  # use all CPU cores
+  param_space:                  # searched by RandomizedSearchCV
+    max_depth: [4, 6, 10, 16]               # how deep each tree may grow
+    min_samples_leaf: [1, 5, 20, 50]        # fewest rows allowed in a leaf (bigger = less overfitting)
+    max_features: [sqrt, 0.6, 1.0]          # share of columns each split may consider
+  tuning:
+    n_iter: 8                   # number of random combinations to try
+    cv_folds: 3                 # cross-validation folds per combination
+    scoring: average_precision  # PR-AUC: suits imbalanced data, threshold-free
+    sample_size: 30000          # tune on a stratified subsample for speed (null = all rows)
+
+# decision_tree: section goes here when that file switches to common.py
