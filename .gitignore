@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .venv/
-saved_model/*.joblib
+saved_model/*
+!saved_model/README.md
+results/
 scratch*.ipynb
 Untitled*
