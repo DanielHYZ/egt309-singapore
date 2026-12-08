@@ -6,6 +6,7 @@
 # * `temperature_missing` indicator column (14% of temperatures are missing)
 # * median imputation, fitted on the training split only (inside the Pipeline)
 # * stratified split + class weights (only ~20% of rows are positive)
+# * two-stage tuning: a coarse random search, then a fine search around its winner
 #
 # Only the five sensor readings are used as inputs. The derived columns (machine_status,
 # anomaly_flag, failure_type, predicted_remaining_life, downtime_risk) reproduce the target
@@ -31,12 +32,14 @@ from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
-from sklearn.metrics import (average_precision_score, classification_report,
-                             confusion_matrix, f1_score, precision_recall_curve,
-                             precision_score, recall_score, roc_auc_score)
+from sklearn.metrics import (ConfusionMatrixDisplay, accuracy_score, average_precision_score,
+                             classification_report, confusion_matrix, f1_score,
+                             precision_recall_curve, precision_score, recall_score,
+                             roc_auc_score)
 from sklearn.model_selection import (RandomizedSearchCV, StratifiedKFold,
                                      cross_val_predict, train_test_split)
 from sklearn.pipeline import Pipeline
+from sklearn.tree import plot_tree
 
 # Shared code, imported (not copied) so every model does these steps the same way
 from common import CONFIG, FeatureBuilder, best_threshold, load_data, resolve, split_data
@@ -85,7 +88,10 @@ class RandomForestMaintenanceModel:
 
         self.pipeline_: Optional[Pipeline] = None
         self.best_params_: Dict = {}
-        self.cv_score_: float = float("nan")
+        self.cv_score_: float = float("nan")      # best cross-validation score (coarse or fine)
+        self.coarse_params_: Dict = {}            # winner of the first, wide search
+        self.coarse_score_: float = float("nan")
+        self.fine_score_: Optional[float] = None  # None when fine tuning is switched off
         self.threshold_: float = 0.5
 
     # ---- building blocks ------------------------------------------------- #
@@ -102,22 +108,68 @@ class RandomForestMaintenanceModel:
             raise KeyError(f"Columns missing from the data: {missing}")
         return df[self.feature_columns]
 
+    def _search(self, pipeline: Pipeline, X, y, cv, space: dict, n_iter: int):
+        """Random search over ``space``; returns the best parameters and their CV score."""
+        grid_size = int(np.prod([len(v) for v in space.values()]))
+        search = RandomizedSearchCV(
+            pipeline,
+            param_distributions={f"model__{k}": v for k, v in space.items()},
+            n_iter=min(n_iter, grid_size), scoring=self.tuning["scoring"],
+            cv=cv, random_state=self.random_state, refit=False)
+        search.fit(X, y)
+        return search.best_params_, float(search.best_score_)
+
+    def _neighbours(self, best: dict) -> dict:
+        """Small search space around the coarse winner, for the fine-tuning stage.
+
+        Whole numbers (max_depth, min_samples_leaf) are tried at the winner and at +/- a share of
+        it (``fine_int_step``); fractions (max_features) at +/- ``fine_float_step``; words
+        (e.g. "sqrt") and None are kept as they are.
+        """
+        int_step = self.tuning.get("fine_int_step", 0.3)
+        float_step = self.tuning.get("fine_float_step", 0.1)
+        space = {}
+        for name, value in best.items():
+            key = name.replace("model__", "")
+            if value is None or isinstance(value, (bool, str)):
+                space[key] = [value]
+            elif isinstance(value, int):
+                step = max(1, round(value * int_step))
+                space[key] = sorted({max(1, value - step), value, value + step})
+            else:
+                space[key] = sorted({round(max(0.1, value - float_step), 2), value,
+                                     round(min(1.0, value + float_step), 2)})
+        return space
+
     def _tune(self, pipeline: Pipeline, X, y, cv) -> None:
-        """Random search on a stratified subsample; stores best params and CV score."""
+        """Two-stage tuning on a stratified subsample.
+
+        Stage 1 (coarse): random search over the whole grid in ``param_space``.
+        Stage 2 (fine, optional): search a small neighbourhood around the stage 1 winner and keep
+        its result only if it scores better on the same folds.
+        """
         sample = self.tuning.get("sample_size")
         if sample and len(X) > sample:
             X, _, y, _ = train_test_split(X, y, train_size=sample, stratify=y,
                                           random_state=self.random_state)
-        grid_size = int(np.prod([len(v) for v in self.param_space.values()]))
-        search = RandomizedSearchCV(
-            pipeline,
-            param_distributions={f"model__{k}": v for k, v in self.param_space.items()},
-            n_iter=min(self.tuning["n_iter"], grid_size), scoring=self.tuning["scoring"],
-            cv=cv, random_state=self.random_state, refit=False)
-        search.fit(X, y)
-        self.best_params_, self.cv_score_ = search.best_params_, float(search.best_score_)
-        logger.info("Best params: %s (CV %s = %.4f)", self.best_params_,
-                    self.tuning["scoring"], self.cv_score_)
+        scoring = self.tuning["scoring"]
+
+        self.coarse_params_, self.coarse_score_ = self._search(
+            pipeline, X, y, cv, self.param_space, self.tuning["n_iter"])
+        self.best_params_, self.cv_score_ = self.coarse_params_, self.coarse_score_
+        logger.info("Coarse search best: %s (CV %s = %.4f)", self.coarse_params_, scoring,
+                    self.coarse_score_)
+
+        if self.tuning.get("fine_tune"):
+            params, self.fine_score_ = self._search(
+                pipeline, X, y, cv, self._neighbours(self.coarse_params_),
+                self.tuning.get("fine_n_iter", 10))
+            logger.info("Fine search best:   %s (CV %s = %.4f)", params, scoring, self.fine_score_)
+            if self.fine_score_ > self.coarse_score_:
+                self.best_params_, self.cv_score_ = params, self.fine_score_
+            else:
+                logger.info("Fine search did not beat the coarse winner, so the coarse one is kept")
+        logger.info("Best params: %s (CV %s = %.4f)", self.best_params_, scoring, self.cv_score_)
 
     # ---- public API ------------------------------------------------------ #
     def fit(self, df: pd.DataFrame, y) -> "RandomForestMaintenanceModel":
@@ -152,6 +204,7 @@ class RandomForestMaintenanceModel:
         pred = (proba >= self.threshold_).astype(int)
         tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
         metrics = {
+            "accuracy": accuracy_score(y, pred),
             "roc_auc": roc_auc_score(y, proba),
             "pr_auc": average_precision_score(y, proba),
             "precision": precision_score(y, pred, zero_division=0),
@@ -215,6 +268,45 @@ class RandomForestMaintenanceModel:
         plt.close(fig)
         return path
 
+    def save_results(self, df: pd.DataFrame, y, metrics: Dict[str, float], importance: pd.DataFrame,
+                     output=None) -> Path:
+        """Write the same kinds of result files as the decision tree (not the model itself).
+
+        random_forest_metrics.csv, random_forest_feature_importance.csv,
+        random_forest_confusion_matrix.png, random_forest_structure.png
+        (``random_forest_results.png`` is written by ``save_plots``).
+        """
+        output = Path(output) if output else MODEL_PATH.parent
+        output.mkdir(parents=True, exist_ok=True)
+
+        keep = ["accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc", "threshold"]
+        pd.DataFrame([{k: metrics[k] for k in keep}]).to_csv(
+            output / "random_forest_metrics.csv", index=False)
+        importance.to_csv(output / "random_forest_feature_importance.csv", index=False)
+
+        ConfusionMatrixDisplay(
+            confusion_matrix(y, self.predict(df), labels=[0, 1]),
+            display_labels=["No maintenance", "Maintenance"],
+        ).plot(cmap="Blues", values_format="d")
+        plt.title("Random Forest — held-out test readings")
+        plt.tight_layout()
+        plt.savefig(output / "random_forest_confusion_matrix.png", dpi=150)
+        plt.close()
+
+        # One tree out of the forest, as a readable example of the rules the forest is built from
+        forest = self.pipeline_.named_steps["model"]
+        names = list(self.pipeline_.named_steps["features"]
+                     .transform(self._select_columns(df).head(5)).columns)
+        plt.figure(figsize=(17, 8))
+        plot_tree(forest.estimators_[0], feature_names=names,
+                  class_names=["No maintenance", "Maintenance"],
+                  filled=True, rounded=True, max_depth=3, fontsize=8)
+        plt.title(f"Random Forest — first of {len(forest.estimators_)} trees, first 4 levels only")
+        plt.tight_layout()
+        plt.savefig(output / "random_forest_structure.png", dpi=140, bbox_inches="tight")
+        plt.close()
+        return output
+
     # ---- persistence ----------------------------------------------------- #
     def save(self, path=MODEL_PATH) -> Path:
         path = Path(path)
@@ -254,20 +346,29 @@ if __name__ == "__main__":
 if __name__ == "__main__":
     model = RandomForestMaintenanceModel(calendar_features=USE_CALENDAR_FEATURES)
     model.fit(X_train, y_train)
+    print(f"\nChosen hyperparameters: {model.best_params_}")
+    print(f"Best cross-validation {TUNING['scoring']}: {model.cv_score_:.4f}")
 
 # %% 7. Evaluate on the held-out test set
 if __name__ == "__main__":
     metrics = model.evaluate(X_test, y_test)
-    print(pd.Series(metrics).round(4).to_string())
+    print("\n=== Random Forest TEST metrics ===")
+    for name in ["accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc"]:
+        print(f"{name:>10}: {metrics[name]:.4f}")
+    print(f"{'threshold':>10}: {metrics['threshold']:.4f}")
 
 # %% 8. Which features matter? (permutation importance)
 if __name__ == "__main__":
     importance = model.feature_importance(X_test, y_test)
+    print("\nFeature importance (drop in PR-AUC when the column is shuffled):")
     print(importance.round(4).to_string(index=False))
 
-# %% 9. Plot the results (saved as a PNG next to the model)
+# %% 9. Save the results: CSVs and charts, like the decision tree
 if __name__ == "__main__":
-    print(f"Plots saved to {model.save_plots(X_test, y_test, importance)}")
+    output_dir = model.save_results(X_test, y_test, metrics, importance)
+    model.save_plots(X_test, y_test, importance)
+    print(f"\nSaved evaluation CSVs and charts in: {output_dir}")
+    print("Note: sensor feature importance is descriptive, not proof of causation.")
 
 # %% 10. Save the model
 if __name__ == "__main__":
