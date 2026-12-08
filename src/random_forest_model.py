@@ -11,13 +11,12 @@
 # anomaly_flag, failure_type, predicted_remaining_life, downtime_risk) reproduce the target
 # exactly, i.e. they leak it, so they are left out.
 #
-# The classes (cells 3-5) are import-safe: `from random_forest_model import
-# RandomForestMaintenanceModel` does not retrain anything. The run cells (6-11) only execute
-# when the file is run directly.
+# The class (cell 3) is import-safe: `from random_forest_model import
+# RandomForestMaintenanceModel` does not retrain anything. The run cells (4-9) only execute
+# when the file is run directly. Loading, cleaning and the alert threshold come from common.py.
 
 # %% 1. Imports
 import logging
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -25,16 +24,19 @@ from typing import Dict, List, Optional
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (average_precision_score, classification_report,
-                             confusion_matrix, f1_score, precision_recall_curve,
-                             precision_score, recall_score, roc_auc_score)
+                             confusion_matrix, f1_score, precision_score,
+                             recall_score, roc_auc_score)
 from sklearn.model_selection import (RandomizedSearchCV, StratifiedKFold,
                                      cross_val_predict, train_test_split)
 from sklearn.pipeline import Pipeline
+
+# Shared code, imported (not copied) so every model does these steps the same way
+from common import FeatureBuilder, best_threshold, load_data
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
@@ -72,40 +74,7 @@ TUNING = {
 THRESHOLD_BETA = 1.0                # F-beta used to choose the alert threshold (1.0 = F1)
 
 
-# %% 3. Cleaning / feature engineering
-class FeatureBuilder(BaseEstimator, TransformerMixin):
-    """Stateless cleaning step (nothing is learned, so there is no leakage).
-
-    abs_columns               : take the absolute value (negative vibration is a sign flip).
-    missing_indicator_columns : add ``<col>_missing`` = 1 where the value is NaN.
-    calendar_features         : optionally replace ``timestamp`` with ``hour`` and ``weekday``.
-    """
-
-    def __init__(self, abs_columns=("vibration",), missing_indicator_columns=("temperature",),
-                 calendar_features=False, timestamp_column="timestamp"):
-        self.abs_columns = abs_columns
-        self.missing_indicator_columns = missing_indicator_columns
-        self.calendar_features = calendar_features
-        self.timestamp_column = timestamp_column
-
-    def fit(self, X, y=None):
-        return self
-
-    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        X = X.copy()
-        for col in self.abs_columns:
-            X[col] = X[col].abs()
-        for col in self.missing_indicator_columns:
-            X[f"{col}_missing"] = X[col].isna().astype(int)
-        if self.calendar_features:
-            ts = pd.to_datetime(X[self.timestamp_column])
-            X["hour"] = ts.dt.hour
-            X["weekday"] = ts.dt.weekday
-            X = X.drop(columns=self.timestamp_column)
-        return X
-
-
-# %% 4. The model: tune -> choose threshold -> fit -> evaluate -> save
+# %% 3. The model: tune -> choose threshold -> fit -> evaluate -> save
 class RandomForestMaintenanceModel:
     """Random Forest alert model for predicting ``maintenance_required``."""
 
@@ -159,15 +128,6 @@ class RandomForestMaintenanceModel:
         logger.info("Best params: %s (CV %s = %.4f)", self.best_params_,
                     self.tuning["scoring"], self.cv_score_)
 
-    def _best_threshold(self, y_true, proba) -> float:
-        """Probability cut-off that maximises F-beta."""
-        precision, recall, thresholds = precision_recall_curve(y_true, proba)
-        p, r = precision[:-1], recall[:-1]
-        denom = self.beta ** 2 * p + r
-        fbeta = np.divide((1 + self.beta ** 2) * p * r, denom,
-                          out=np.zeros_like(denom), where=denom > 0)
-        return float(thresholds[int(np.argmax(fbeta))])
-
     # ---- public API ------------------------------------------------------ #
     def fit(self, df: pd.DataFrame, y) -> "RandomForestMaintenanceModel":
         """Train on a DataFrame that contains the feature columns (extra columns are ignored)."""
@@ -180,7 +140,7 @@ class RandomForestMaintenanceModel:
 
         # Threshold from out-of-fold predictions, so the test set is never used for it
         oof = cross_val_predict(clone(pipeline), X, y, cv=cv, method="predict_proba")[:, 1]
-        self.threshold_ = self._best_threshold(y, oof)
+        self.threshold_ = best_threshold(y, oof, self.beta)
         logger.info("Alert threshold: %.3f (maximises F%g on out-of-fold predictions)",
                     self.threshold_, self.beta)
 
@@ -238,33 +198,23 @@ class RandomForestMaintenanceModel:
     def load(path=MODEL_PATH) -> "RandomForestMaintenanceModel":
         """Load a saved model, also when it was saved from a session that ran this file directly."""
         main = sys.modules["__main__"]
-        for cls in (RandomForestMaintenanceModel, FeatureBuilder):
-            if not hasattr(main, cls.__name__):
-                setattr(main, cls.__name__, cls)
+        # FeatureBuilder is pickled as common.FeatureBuilder, so only this class needs the shim
+        if not hasattr(main, "RandomForestMaintenanceModel"):
+            setattr(main, "RandomForestMaintenanceModel", RandomForestMaintenanceModel)
         return joblib.load(path)
-
-
-# %% 5. Data loading helper
-def load_data(source, table: str = TABLE_NAME) -> pd.DataFrame:
-    """Read a CSV, or a SQLite database table, into a DataFrame."""
-    source = Path(source)
-    if source.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
-        with sqlite3.connect(source) as conn:
-            return pd.read_sql_query(f'SELECT * FROM "{table}"', conn)
-    return pd.read_csv(source)
 
 
 # %% [markdown]
 # ## Run the pipeline
 # The cells below only execute when this file is run directly (not when it is imported).
 
-# %% 6. Load the data
+# %% 4. Load the data
 if __name__ == "__main__":
-    df = load_data(DATA_PATH)
+    df = load_data(DATA_PATH, TABLE_NAME)
     print(f"{df.shape[0]:,} rows x {df.shape[1]} columns")
     print(f"Positive rate: {df[TARGET].mean():.3f}")
 
-# %% 7. Stratified train/test split
+# %% 5. Stratified train/test split
 if __name__ == "__main__":
     input_cols = SENSOR_FEATURES + (["timestamp"] if USE_CALENDAR_FEATURES else [])
     X_train, X_test, y_train, y_test = train_test_split(
@@ -273,21 +223,21 @@ if __name__ == "__main__":
     print(f"Train {len(X_train):,} rows | test {len(X_test):,} rows | "
           f"positive rate train {y_train.mean():.3f}, test {y_test.mean():.3f}")
 
-# %% 8. Train: tune hyper-parameters, choose the alert threshold, fit
+# %% 6. Train: tune hyper-parameters, choose the alert threshold, fit
 if __name__ == "__main__":
     model = RandomForestMaintenanceModel(calendar_features=USE_CALENDAR_FEATURES)
     model.fit(X_train, y_train)
 
-# %% 9. Evaluate on the held-out test set
+# %% 7. Evaluate on the held-out test set
 if __name__ == "__main__":
     metrics = model.evaluate(X_test, y_test)
     print(pd.Series(metrics).round(4).to_string())
 
-# %% 10. Which features matter? (permutation importance)
+# %% 8. Which features matter? (permutation importance)
 if __name__ == "__main__":
     importance = model.feature_importance(X_test, y_test)
     print(importance.round(4).to_string(index=False))
 
-# %% 11. Save the model
+# %% 9. Save the model
 if __name__ == "__main__":
     print(f"Model saved to {model.save()}")
