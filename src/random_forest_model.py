@@ -14,7 +14,8 @@
 #
 # The class (cell 3) is import-safe: `from random_forest_model import
 # RandomForestMaintenanceModel` does not retrain anything. The run cells (4-10) only execute
-# when the file is run directly. Loading, cleaning and the alert threshold come from common.py.
+# when the file is run directly. Loading, cleaning, the alert threshold, the metrics, feature
+# importance and the shared result files come from common.py.
 
 # %% 1. Imports
 import logging
@@ -28,24 +29,20 @@ matplotlib.use("Agg")  # Save charts as PNG without needing a GUI.
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.inspection import permutation_importance
-from sklearn.metrics import (
-    ConfusionMatrixDisplay, accuracy_score, average_precision_score,
-    confusion_matrix, precision_recall_curve, precision_score, recall_score,
-)
-from sklearn.model_selection import RandomizedSearchCV, cross_val_predict, train_test_split
+from sklearn.metrics import (average_precision_score, precision_recall_curve,
+                             precision_score, recall_score)
+from sklearn.model_selection import RandomizedSearchCV, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.tree import plot_tree
 
 # Shared code, imported (not copied) so every model does these steps the same way
-from common import (CONFIG, FeatureBuilder, best_threshold, compute_metrics,
-                    load_data, make_folds, resolve, split_data)
+from common import (CONFIG, FeatureBuilder, compute_feature_importance, compute_metrics,
+                    load_data, make_folds, oof_threshold, resolve, save_result_files,
+                    setup_logging, split_data)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                    datefmt="%H:%M:%S")
+setup_logging()
 logger = logging.getLogger(__name__)
 
 # %% 2. Settings (all tunable values live in config.yaml, not inside the code below)
@@ -182,10 +179,7 @@ class RandomForestMaintenanceModel:
         pipeline.set_params(**self.best_params_)
 
         # Threshold from out-of-fold predictions, so the test set is never used for it
-        oof = cross_val_predict(clone(pipeline), X, y, cv=cv, method="predict_proba")[:, 1]
-        self.threshold_ = best_threshold(y, oof, self.beta)
-        logger.info("Alert threshold: %.3f (maximises F%g on out-of-fold predictions)",
-                    self.threshold_, self.beta)
+        self.threshold_ = oof_threshold(pipeline, X, y, cv, self.beta)
 
         self.pipeline_ = pipeline.fit(X, y)
         return self
@@ -199,24 +193,17 @@ class RandomForestMaintenanceModel:
         return (self.predict_proba(df) >= self.threshold_).astype(int)
 
     def evaluate(self, df: pd.DataFrame, y) -> Dict[str, float]:
-        """Return ranking metrics and classification metrics at the tuned threshold."""
-        proba = self.predict_proba(df)
-        metrics = compute_metrics(y, proba, self.threshold_)
-        metrics["accuracy"] = accuracy_score(y, proba >= self.threshold_)
-        return metrics
+        """Return ranking metrics and classification metrics (accuracy included) at the tuned
+        threshold, from common.compute_metrics."""
+        return compute_metrics(y, self.predict_proba(df), self.threshold_)
 
-    def feature_importance(self, df: pd.DataFrame, y, n_repeats: int = 5,
-                           sample_size: int = 10_000) -> pd.DataFrame:
-        """Permutation importance: drop in PR-AUC when one input column is shuffled."""
-        X = self._select_columns(df)
-        if len(X) > sample_size:
-            X = X.sample(sample_size, random_state=self.random_state)
-            y = y.loc[X.index]
-        result = permutation_importance(self.pipeline_, X, y, scoring="average_precision",
-                                        n_repeats=n_repeats, random_state=self.random_state)
-        return (pd.DataFrame({"feature": X.columns, "importance": result.importances_mean,
-                              "std": result.importances_std})
-                .sort_values("importance", ascending=False).reset_index(drop=True))
+    def feature_importance(self, df: pd.DataFrame, y) -> pd.DataFrame:
+        """Permutation importance: drop in PR-AUC when one input column is shuffled.
+
+        Shared with the other models (common.compute_feature_importance, settings in
+        config.yaml), so the tables compare directly.
+        """
+        return compute_feature_importance(self.pipeline_, self._select_columns(df), y, CONFIG)
 
     def save_plots(self, df: pd.DataFrame, y, importance: pd.DataFrame, path=PLOT_PATH) -> Path:
         """Save one PNG: feature importance (left) and the precision-recall curve (right).
@@ -257,28 +244,15 @@ class RandomForestMaintenanceModel:
 
     def save_results(self, df: pd.DataFrame, y, metrics: Dict[str, float], importance: pd.DataFrame,
                      output=None) -> Path:
-        """Write the same kinds of result files as the decision tree (not the model itself).
+        """Write the result files (not the model itself).
 
-        random_forest_metrics.csv, random_forest_feature_importance.csv,
-        random_forest_confusion_matrix.png, random_forest_structure.png
+        random_forest_metrics.csv, random_forest_feature_importance.csv and
+        random_forest_confusion_matrix.png come from common.save_result_files, in the same
+        format as the other models; random_forest_structure.png is drawn here
         (``random_forest_results.png`` is written by ``save_plots``).
         """
-        output = Path(output) if output else MODEL_PATH.parent
-        output.mkdir(parents=True, exist_ok=True)
-
-        keep = ["accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc", "threshold"]
-        pd.DataFrame([{k: metrics[k] for k in keep}]).to_csv(
-            output / "random_forest_metrics.csv", index=False)
-        importance.to_csv(output / "random_forest_feature_importance.csv", index=False)
-
-        ConfusionMatrixDisplay(
-            confusion_matrix(y, self.predict(df), labels=[0, 1]),
-            display_labels=["No maintenance", "Maintenance"],
-        ).plot(cmap="Blues", values_format="d")
-        plt.title("Random Forest — held-out test readings")
-        plt.tight_layout()
-        plt.savefig(output / "random_forest_confusion_matrix.png", dpi=150)
-        plt.close()
+        output = save_result_files("random_forest", metrics, importance,
+                                   output or MODEL_PATH.parent)
 
         # One tree out of the forest, as a readable example of the rules the forest is built from
         forest = self.pipeline_.named_steps["model"]
