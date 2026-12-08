@@ -1,0 +1,27 @@
+# Docker Compose for EGT309 Project 1. Both services use the same image, built from the Dockerfile.
+#
+# JupyterLab (open the http://127.0.0.1:8888/lab?token=... link printed in the log):
+#   docker compose up --build
+#
+# Whole pipeline, all three models (runs run.sh, then exits):
+#   docker compose run --rm pipeline
+#
+# Just one model (anything after the service name replaces the default command):
+#   docker compose run --rm pipeline python src/gradient_boosting_model.py
+
+services:
+  jupyter:
+    build: .
+    image: egt309-dev        # same image name as the README's docker build command
+    ports:
+      - "8888:8888"          # JupyterLab
+    volumes:
+      - .:/app               # the project folder is shared, so edits and results are saved to your own copy
+
+  pipeline:
+    build: .
+    image: egt309-dev
+    volumes:
+      - .:/app
+    command: bash run.sh     # default: train and evaluate all three models
+    profiles: [pipeline]     # not started by `docker compose up`, only by `docker compose run pipeline`
