@@ -58,8 +58,9 @@ Settings are in `config.yaml`: the shared ones (data path, seed, test size, aler
   `machine_status = 2` (failure), any `failure_type` other than Normal, `anomaly_flag = 1`, `downtime_risk > 0`.
   They describe a failure or anomaly that has already been detected, so they are not used as inputs.
   `predicted_remaining_life` looks useful overall (AUC 0.765 on its own), but among non-anomaly rows its AUC is only 0.586, so it adds almost nothing beyond the sensors and is also left out.
-- **Recall limit:** only 45.3% of readings needing maintenance are anomaly-flagged "obvious" cases; the other 54.7% look like normal readings on every sensor, which caps recall for every model (see Results).
-- <more findings to be added by Brendan from the EDA notebook>
+- **Only two sensors carry signal:** every reading above 90 °C (6.8% of observed temperatures) or above 80 mm/s of vibration (2.3% of readings) is an anomaly. `humidity`, `pressure` and `energy_consumption` are flat and uniform, show no link to the target, and the five sensors are essentially uncorrelated with each other (|r| ≤ 0.01).
+- **No machine, calendar or time effect:** the maintenance rate does not depend on `machine_id`, hour or weekday (chi-square p = 0.24, 0.35 and 0.72) and is flat over the timeline (19.4% to 19.9% in every fifth, lag-1 autocorrelation 0.001). So a stratified random split is safe and calendar features are left out.
+- **Recall limit:** only 45.3% of readings needing maintenance are anomaly-flagged "obvious" cases; the other 54.7% look like normal readings on every sensor. A sensors-only rule (temperature > 90 or vibration > 80) has precision 1.000 but recall only 0.406, so recall of about 0.4 is the limit for any model that sees only the sensors (see Results).
 
 ## Feature engineering
 Inputs: the five sensors (`temperature`, `vibration`, `humidity`, `pressure`, `energy_consumption`) plus:
