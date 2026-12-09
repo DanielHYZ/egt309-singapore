@@ -22,7 +22,6 @@ CSV summaries and PNG visualizations are also written to saved_model/.
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
 import joblib
@@ -32,46 +31,16 @@ matplotlib.use("Agg")  # Generate PNG images even without an open desktop window
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import RandomizedSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 
-# Make custom sklearn transformers importable across Python processes. This is
-# necessary for loading a joblib model saved when this file runs as a script.
-PROJECT_ROOT = (Path(__file__).resolve().parent.parent if
-                Path(__file__).resolve().parent.name == "src" else Path(__file__).resolve().parent)
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-class FeatureBuilder(BaseEstimator, TransformerMixin):
-    """Compatibility transformer for previously saved Decision Tree pipelines."""
-
-    def fit(self, X, y=None):
-        """Return self; there are no parameters to learn from the data."""
-        return self
-
-    def transform(self, X):
-        """Return cleaned sensor columns and a temperature-missing indicator."""
-        X = X.copy()
-        X["vibration"] = X["vibration"].abs()
-        X["temperature_missing"] = X["temperature"].isna().astype(int)
-        return X
-
-
-from src.common import (
-    FeatureBuilder as SharedFeatureBuilder,
+from common import (
+    FeatureBuilder,
     compute_feature_importance, compute_metrics, load_config, load_data, make_folds,
     oof_threshold, resolve as repo_path, save_result_files, setup_logging, split_data,
 )
-
-
-# Joblib must be able to import this class by a stable Python module name.
-# Both `python src/decision_tree_model.py` and `python -m src.decision_tree_model` work.
-FeatureBuilder.__module__ = "src.decision_tree_model" if Path(__file__).resolve().parent.name == "src" else "decision_tree_model"
-if __name__ == "__main__":
-    sys.modules.setdefault(FeatureBuilder.__module__, sys.modules[__name__])
 
 
 class DecisionTreeMaintenanceModel:
@@ -122,7 +91,7 @@ class DecisionTreeMaintenanceModel:
         This prevents using validation/test medians during model training.
         """
         return Pipeline([
-            ("features", SharedFeatureBuilder()),
+            ("features", FeatureBuilder()),
             ("impute", SimpleImputer(strategy="median")),
             ("model", DecisionTreeClassifier(**self.dt_params)),
         ])
