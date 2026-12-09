@@ -6,13 +6,12 @@ Boosting models: fit -> predict/evaluate -> feature_importance.
 Input: config.yaml -> data.path -> data/proj_machine_readings.csv (default).
 Preprocessing: use the team's existing FeatureBuilder (absolute vibration,
 missing-temperature flag) and median imputation fitted on training folds.
-Derived columns that may leak the target are deliberately excluded.
+Only the five configured sensor columns enter the pipeline. Derived columns
+can reveal how the maintenance label was created, inflating test scores.
 
 From the repository root (VS Code terminal):
     python src/decision_tree_model.py
 
-For a quick smoke test:
-    python src/decision_tree_model.py --max-rows 2000 --n-iter 2
 
 Configuration is loaded via the same common.py helper used by the team.
 The fitted pipeline and decision threshold are saved to a .joblib file.
@@ -46,8 +45,8 @@ from common import (
 class DecisionTreeMaintenanceModel:
     """Train, tune and evaluate a Decision Tree maintenance-alert classifier.
 
-    The class intentionally exposes methods similar to the team's other
-    classifiers so that a future ``pipeline.py`` can call all three models.
+    An instance keeps the fitted pipeline, search results and alert threshold
+    together so prediction and evaluation use the same learned settings.
 
     Args:
         dt_params: Fixed DecisionTreeClassifier settings.
@@ -67,7 +66,12 @@ class DecisionTreeMaintenanceModel:
 
     def __init__(self, dt_params=None, param_space=None, tuning=None,
                  beta=None, random_state=None, feature_columns=None, config=None):
-        # Read team-wide settings through common.py, or accept pipeline-provided config.
+        """Set up an instance. Training starts when the caller invokes fit().
+
+        None means use the shared configuration. Copy the lists and dictionaries
+        so local overrides, such as setting the tree seed, leave the caller's
+        configuration intact.
+        """
         config = load_config() if config is None else config
         self.config = config
         section = config["decision_tree"]
@@ -86,9 +90,11 @@ class DecisionTreeMaintenanceModel:
     def _build_pipeline(self) -> Pipeline:
         """Create the preprocessing and classifier pipeline before training.
 
-        ``FeatureBuilder`` fixes vibration signs and creates a missing-value
-        indicator. The median imputer learns only from the training fold.
-        This prevents using validation/test medians during model training.
+        The EDA supports using vibration magnitude. Record whether temperature
+        was missing before filling it so the tree can distinguish imputed values.
+        The median is robust to extremes. Putting imputation inside the pipeline
+        makes each cross-validation fit learn medians from its own training rows.
+        A tree learns feature cutoffs directly and needs no scaling.
         """
         return Pipeline([
             ("features", FeatureBuilder()),
@@ -97,7 +103,7 @@ class DecisionTreeMaintenanceModel:
         ])
 
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "DecisionTreeMaintenanceModel":
-        """Tune the tree and fit it using training data ONLY.
+        """Tune and fit the tree using only the training split.
 
         Args:
             X: Training DataFrame with five sensor columns; other columns ignored.
@@ -107,14 +113,19 @@ class DecisionTreeMaintenanceModel:
             The fitted DecisionTreeMaintenanceModel instance.
 
         Notes:
-            RandomizedSearchCV tests candidate tree settings using stratified
-            cross-validation and average precision (PR-AUC). A separate set of
-            out-of-fold training predictions selects the alert threshold.
+            Random search limits the number of settings to try. Stratification
+            keeps the maintenance share similar across folds. Average precision
+            (reported as PR-AUC) scores the ranking of the minority class
+            before an alert threshold is selected. The best pipeline is refit
+            on all training rows. Fold-held-out training predictions are then
+            used to choose the alert threshold by maximizing F-beta.
         """
         X = X[self.feature_columns]
         cv = make_folds({"random_state": self.random_state}, self.tuning["cv_folds"])
         base = self._build_pipeline()
+        # The model__ prefix directs each search setting to the named tree step.
         space = {f"model__{key}": values for key, values in self.param_space.items()}
+        # Each setting can be paired with every option for the other settings.
         available = int(np.prod([len(v) for v in space.values()]))
         search = RandomizedSearchCV(
             base, param_distributions=space,
@@ -127,18 +138,23 @@ class DecisionTreeMaintenanceModel:
         self.best_params_ = search.best_params_
         self.cv_score_ = float(search.best_score_)
 
-        # Out-of-fold probabilities do not use the held-out final test set.
+        # Each training row gets a score from a fold model fitted without that row.
         self.threshold_ = oof_threshold(self.pipeline_, X, y, cv, self.beta)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        """Return the predicted probability of maintenance for each reading."""
+        """Return one maintenance probability per row.
+
+        Select the sensor columns in training order. The pipeline returns two
+        probability columns for labels 0 and 1, so [:, 1] takes the second
+        column for every row.
+        """
         if self.pipeline_ is None:
             raise RuntimeError("Train the model with fit() before predicting.")
         return self.pipeline_.predict_proba(X[self.feature_columns])[:, 1]
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
-        """Return 0/1 maintenance alerts using the tuned probability threshold."""
+        """Flag scores at or above the tuned cutoff and convert booleans to 0/1."""
         return (self.predict_proba(X) >= self.threshold_).astype(int)
 
     def evaluate(self, X: pd.DataFrame, y: pd.Series) -> dict:
@@ -157,8 +173,10 @@ class DecisionTreeMaintenanceModel:
     def feature_importance(self, X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
         """Measure changes in PR-AUC when each original feature is shuffled.
 
-        Uses the shared common.compute_feature_importance with the settings in
-        config.yaml (feature_importance section), same as the other models.
+        Shuffling breaks the link between a sensor and the rest of each row.
+        A larger score drop indicates that the fitted pipeline relies more on
+        that input on this dataset. The shared scoring and repeat settings
+        let us compare results across models.
 
         Args:
             X: Held-out test feature DataFrame.
@@ -181,7 +199,11 @@ class DecisionTreeMaintenanceModel:
             decision_tree_metrics.csv, decision_tree_feature_importance.csv,
             decision_tree_confusion_matrix.png (common.save_result_files, same
             format as the other models), decision_tree_structure.png,
-            decision_tree.joblib (the pipeline and chosen threshold).
+            decision_tree.joblib (pipeline, chosen threshold and input columns).
+
+        The chart shows the root and the next three levels for readability.
+        The joblib file preserves the full fitted pipeline and the separate
+        cutoff needed to turn future probabilities into maintenance alerts.
         """
         if self.pipeline_ is None:
             raise RuntimeError("Fit the model first.")
@@ -209,10 +231,11 @@ class DecisionTreeMaintenanceModel:
 
 
 def main() -> None:
-    """Load the machine readings, train the class-based model and show results.
+    """Run the command-line workflow from data loading to reporting.
 
-    This direct-run function is optional for integration: another script can
-    import ``DecisionTreeMaintenanceModel`` without immediately training it.
+    Parse overrides for the input path, quick runs and saving. Validate the
+    required columns and binary target before splitting the data. Fit and tune
+    on the training split, then report metrics and importance on the test split.
     """
     setup_logging()  # shows the tuning, threshold and classification-report log messages
     parser = argparse.ArgumentParser(description="EGT309 Decision Tree model")
@@ -267,5 +290,6 @@ def main() -> None:
         model.save_results(X_test, y_test, metrics)
 
 
+# Execute training when this file is run directly. Importers can use the class.
 if __name__ == "__main__":
     main()

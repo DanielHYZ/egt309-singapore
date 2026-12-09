@@ -13,9 +13,9 @@ Members: Daniel <full name>, Brendan <full name>, Jayden <full name>
 | src/random_forest_model.py | Brendan |
 | src/decision_tree_model.py | Jayden |
 | src/gradient_boosting_model.py | Daniel |
-| src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Brendan, Daniel |
+| src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Daniel |
 | config.yaml (shared settings and Gradient Boosting by Daniel, Random Forest by Brendan, Decision Tree by Jayden) | Daniel, Brendan, Jayden |
-| Dockerfile, docker-compose.yaml, run.sh, .gitignore, .gitattributes (development environment and pipeline) | Daniel, Jayden |
+| Dockerfile, docker-compose.yaml, run.sh, .gitignore, .gitattributes (development environment and pipeline) | Daniel |
 | Project folder structure | Jayden |
 
 ## Development environment (Docker)
@@ -38,13 +38,20 @@ This starts JupyterLab. To run the models with Compose, see Running the pipeline
 `data/proj_machine_readings.csv` is included in the repository: 100,000 readings (one per minute, 50 machines, 1 Jan to 11 Mar 2025), 13 columns.
 
 ## Running the pipeline
-From the project root, with Docker Compose:
-```
-docker compose run --rm pipeline
-docker compose run --rm pipeline python src/gradient_boosting_model.py
-```
-- The first command runs `run.sh`: all three models, one after another, stopping at the first error. Anyone can reproduce every result with this one command.
-- The second runs just one model (or `random_forest_model.py` / `decision_tree_model.py`). Anything after `pipeline` replaces the default `bash run.sh` command.
+
+Start Docker Desktop and run these commands from the project root. To build the pipeline image before the first run or after changing dependencies, use `docker compose build pipeline`.
+
+| Model selection | Command |
+|---|---|
+| Decision Tree only | `docker compose run --rm pipeline dt` |
+| Random Forest only | `docker compose run --rm pipeline rf` |
+| Gradient Boosting only | `docker compose run --rm pipeline gb` |
+| All three | `docker compose run --rm pipeline` |
+| Decision Tree + Random Forest | `docker compose run --rm pipeline dt rf` |
+
+Compose passes the selectors to `run.sh`. Selected models run in the order given. The default order is Decision Tree, Random Forest, then Gradient Boosting.
+
+If a model fails, the script continues with the remaining selections and returns exit code 1 after all have been attempted. Each run replaces `saved_model/pipeline_status.csv` with the selected models' statuses and exit codes.
 
 Fitted models and outputs are written to `saved_model/` (kept out of git). Every model writes the same three result files in the same format: `<model>_metrics.csv`, `<model>_feature_importance.csv` and `<model>_confusion_matrix.png`. The random forest and decision tree also draw a tree diagram.
 Settings are in `config.yaml`: the shared ones (data path, seed, test size, alert-threshold beta, feature-importance settings) and one section per model, which that model reads.

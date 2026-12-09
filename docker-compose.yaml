@@ -1,27 +1,68 @@
-# Docker Compose for EGT309 Project 1. Both services use the same image, built from the Dockerfile.
+
+# EGT309 Predictive Maintenance Project
+# Docker Compose manages the development environment
+# and the machine learning pipeline.
 #
-# JupyterLab (open the http://127.0.0.1:8888/lab?token=... link printed in the log):
-#   docker compose up --build
+# Available commands:
 #
-# Whole pipeline, all three models (runs run.sh, then exits):
+# Build Docker image:
+#   docker compose build
+#
+# Start JupyterLab:
+#   docker compose up jupyter
+#
+# Run all three models:
 #   docker compose run --rm pipeline
 #
-# Just one model (anything after the service name replaces the default command):
-#   docker compose run --rm pipeline python src/gradient_boosting_model.py
+# Run Decision Tree only (baseline):
+#   docker compose run --rm pipeline dt
+#
+# Run Random Forest only:
+#   docker compose run --rm pipeline rf
+#
+# Run Gradient Boosting only:
+#   docker compose run --rm pipeline gb
+#
+# Run selected models:
+#   docker compose run --rm pipeline dt rf
 
-services:
-  jupyter:
-    build: .
-    image: egt309-dev        # same image name as the README's docker build command
+
+services:                         # Defines the containers Docker can run
+
+  # ---- JupyterLab Development Environment ----
+  jupyter:                       # Service name for JupyterLab
+
+    build: .                     # Build image using Dockerfile in current folder
+    image: egt309-dev            # Name of the Docker image
+
     ports:
-      - "8888:8888"          # JupyterLab
-    volumes:
-      - .:/app               # the project folder is shared, so edits and results are saved to your own copy
+      - "8888:8888"              # Connect laptop port 8888 to container port 8888
 
-  pipeline:
-    build: .
-    image: egt309-dev
     volumes:
-      - .:/app
-    command: bash run.sh     # default: train and evaluate all three models
-    profiles: [pipeline]     # not started by `docker compose up`, only by `docker compose run pipeline`
+      - .:/app                   # Share project folder with /app inside Docker
+                                 # Code changes and saved results remain on laptop
+
+    # No custom command needed because Dockerfile
+    # already starts JupyterLab by default.
+
+
+  # ---- Machine Learning Pipeline ----
+  pipeline:                      # Service name for running ML models
+
+    build: .                     # Build using the same Dockerfile
+    image: egt309-dev            # Reuse the same Python environment as JupyterLab
+
+    volumes:
+      - .:/app                   # Access dataset, Python files and config.yaml
+                                 # Save models and graphs back to project folder
+
+    entrypoint: ["bash", "run.sh"] # Start the pipeline through run.sh
+                                  # run.sh handles model selection and failures
+
+    command: ["all"]             # Default argument: run all three models
+                                 # Can be replaced with dt, rf, gb, etc.
+
+    profiles:
+      - pipeline                 # Do not start pipeline with normal compose up
+                                 # Only start when explicitly requested
+
