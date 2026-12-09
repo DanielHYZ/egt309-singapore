@@ -13,7 +13,7 @@ Members: Daniel <full name>, Brendan <full name>, Jayden <full name>
 | src/random_forest_model.py | Brendan |
 | src/decision_tree_model.py | Jayden |
 | src/gradient_boosting_model.py | Daniel |
-| src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Daniel |
+| src/common.py (shared code; `load_data` and `FeatureBuilder` moved from random_forest_model.py) | Brendan, Daniel |
 | config.yaml (shared settings and Gradient Boosting by Daniel, Random Forest by Brendan, Decision Tree by Jayden) | Daniel, Brendan, Jayden |
 | Dockerfile, docker-compose.yaml, run.sh, .gitignore, .gitattributes (development environment and pipeline) | Daniel |
 | Project folder structure | Jayden |
