@@ -57,12 +57,12 @@ If a model fails, the script continues with the remaining selections and returns
 Fitted models and outputs are written to `saved_model/` (kept out of git). Every model writes the same three result files in the same format: `<model>_metrics.csv`, `<model>_feature_importance.csv` and `<model>_confusion_matrix.png`. The random forest and decision tree also draw a tree diagram, and every model saves its fitted pipeline as `<model>.joblib` (see Using the saved model).
 
 ### Changing settings
-All settings are in `config.yaml`: the shared ones at the top (data path, random seed, test size, alert-threshold beta, feature-importance settings) and one section per model, which only that model reads. The project folder is shared with the container, so an edit takes effect on the next run without rebuilding the image. For example, to make the alert threshold favour recall (F2 instead of F1) and re-run gradient boosting:
+All settings are in `config.yaml`: the shared ones at the top (data path, random seed, test size, alert-threshold beta, feature-importance settings) and one section per model, which only that model reads. The project folder is shared with the container, so an edit takes effect on the next run without rebuilding the image. For example, to make gradient boosting try more combinations and re-run it:
 
-1. In `config.yaml`, change `threshold_beta: 1.0` to `threshold_beta: 2.0`.
+1. In `config.yaml`, under `gradient_boosting:` → `tuning:`, change `n_iter: 10` to `n_iter: 30`.
 2. Run `docker compose run --rm pipeline gb`.
 
-Other common changes: `n_iter` under a model's `tuning` (how many combinations the search tries), the lists under its `param_space` (the values the search picks from), and `calendar_features: true` under `random_forest` (adds hour and weekday from `timestamp`). The Results below use the settings as committed.
+Other common changes: the lists under a model's `param_space` (the values the search picks from), and `calendar_features: true` under `random_forest` (adds hour and weekday from `timestamp`). The Results below use the settings as committed.
 
 ### Without Docker
 With Python 3.12 (the version in the Dockerfile), from the project root:
@@ -97,7 +97,7 @@ Cleaning and imputation are the first steps of each model's scikit-learn `Pipeli
 - **Leakage in the derived columns:** each of these means maintenance in 100% of rows:
   `machine_status = 2` (failure), any `failure_type` other than Normal, `anomaly_flag = 1`, `downtime_risk > 0`.
   They describe a failure or anomaly that has already been detected, so they are not used as inputs.
-  `predicted_remaining_life` looks useful overall (AUC 0.765 on its own), but among non-anomaly rows its AUC is only 0.586, so it adds almost nothing beyond the sensors and is also left out.
+  `predicted_remaining_life` is part of how the label was made: every reading under 20 (5,332 readings) is labelled maintenance, 1,648 of them with no anomaly flag or failure status, so it is left out as well.
 - **Only two sensors carry signal:** every reading above 90 °C (6.8% of observed temperatures) or above 80 mm/s of vibration (2.3% of readings) is an anomaly. `humidity`, `pressure` and `energy_consumption` are flat and uniform, show no link to the target, and the five sensors are essentially uncorrelated with each other (|r| ≤ 0.01).
 - **No machine, calendar or time effect:** the maintenance rate does not depend on `machine_id`, hour or weekday (chi-square p = 0.24, 0.35 and 0.72) and is flat over the timeline (19.4% to 19.9% in every fifth, lag-1 autocorrelation 0.001). So a stratified random split is safe and calendar features are left out.
 - **Recall limit:** only 45.3% of readings needing maintenance are anomaly-flagged "obvious" cases; the other 54.7% look like normal readings on every sensor. A sensors-only rule (temperature > 90 or vibration > 80) has precision 1.000 but recall only 0.406, so recall of about 0.4 is the limit for any model that sees only the sensors (see Results).
@@ -112,7 +112,7 @@ How each of the 13 columns is used (the reasons are in Key EDA findings):
 | `humidity`, `pressure`, `energy_consumption` | Input | Used unchanged. The EDA found no signal in them, and every model gives them almost no weight (see Models and tuning). |
 | `maintenance_required` | Target | 0 = no maintenance, 1 = maintenance. |
 | `machine_status`, `failure_type`, `anomaly_flag`, `downtime_risk` | Not used | Leakage: they record a failure or anomaly that has already been detected. |
-| `predicted_remaining_life` | Not used | Adds almost nothing beyond the sensors once the anomaly cases are set aside. |
+| `predicted_remaining_life` | Not used | Leakage: every reading under 20 is labelled maintenance, so the label was partly made from it. |
 | `machine_id` | Not used | The maintenance rate does not depend on the machine. |
 | `timestamp` | Not used | No hour, weekday or trend effect. The random forest can add `hour` and `weekday` with `calendar_features: true` in `config.yaml` (off by default). |
 
