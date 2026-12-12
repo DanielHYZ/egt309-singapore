@@ -54,9 +54,41 @@ Compose passes the selectors to `run.sh`. Selected models run in the order given
 
 If a model fails, the script continues with the remaining selections and returns exit code 1 after all have been attempted. Each run replaces `saved_model/pipeline_status.csv` with the selected models' statuses and exit codes.
 
-Fitted models and outputs are written to `saved_model/` (kept out of git). Every model writes the same three result files in the same format: `<model>_metrics.csv`, `<model>_feature_importance.csv` and `<model>_confusion_matrix.png`. The random forest and decision tree also draw a tree diagram.
-Settings are in `config.yaml`: the shared ones (data path, seed, test size, alert-threshold beta, feature-importance settings) and one section per model, which that model reads.
-`src/common.py` also holds the code the models share (loading, cleaning, the stratified train/test split, the CV folds, the out-of-fold alert threshold, the metrics, permutation feature importance, the result files and the logging setup), so they are trained and scored on the same rows in the same way.
+Fitted models and outputs are written to `saved_model/` (kept out of git). Every model writes the same three result files in the same format: `<model>_metrics.csv`, `<model>_feature_importance.csv` and `<model>_confusion_matrix.png`. The random forest and decision tree also draw a tree diagram, and every model saves its fitted pipeline as `<model>.joblib` (see Using the saved model).
+
+### Changing settings
+All settings are in `config.yaml`: the shared ones at the top (data path, random seed, test size, alert-threshold beta, feature-importance settings) and one section per model, which only that model reads. The project folder is shared with the container, so an edit takes effect on the next run without rebuilding the image. For example, to make the alert threshold favour recall (F2 instead of F1) and re-run gradient boosting:
+
+1. In `config.yaml`, change `threshold_beta: 1.0` to `threshold_beta: 2.0`.
+2. Run `docker compose run --rm pipeline gb`.
+
+Other common changes: `n_iter` under a model's `tuning` (how many combinations the search tries), the lists under its `param_space` (the values the search picks from), and `calendar_features: true` under `random_forest` (adds hour and weekday from `timestamp`). The Results below use the settings as committed.
+
+### Without Docker
+With Python 3.12 (the version in the Dockerfile), from the project root:
+```
+pip install -r requirements.txt
+bash run.sh                          # all three models, or e.g. bash run.sh dt rf
+python src/decision_tree_model.py    # one model on its own
+```
+On Windows, run `bash run.sh` in Git Bash. To check quickly that the code runs, the decision tree script can train on a small sample in a few seconds without saving anything:
+```
+python src/decision_tree_model.py --max-rows 2000 --n-iter 2 --no-save-results
+```
+
+## Pipeline steps
+Each model file runs the same steps using the shared functions in `src/common.py`, so all three models are trained and scored on the same rows in the same way:
+
+1. **Load** the readings from the path in `config.yaml` (a CSV, or a table in a SQLite `.db` file).
+2. **Split** into 80% training and 20% test rows, stratified on `maintenance_required` (seed 42). Every model gets the same test rows.
+3. **Clean** with `FeatureBuilder`: absolute `vibration` and a `temperature_missing` flag (see Feature engineering). The random forest and decision tree then fill missing `temperature` with the training median.
+4. **Tune** with RandomizedSearchCV: 3-fold stratified cross-validation on the training rows, scored on PR-AUC (the random forest tunes on a 30,000-row sample for speed). The best settings are then refitted on all training rows.
+5. **Choose the alert threshold** from out-of-fold predictions on the training rows: the probability cut-off with the best F1.
+6. **Evaluate** once on the test rows: PR-AUC, ROC-AUC, accuracy, precision, recall, F1 and the confusion matrix.
+7. **Measure feature importance** on the test rows: the drop in PR-AUC when one sensor is shuffled (permutation importance).
+8. **Save** the result files and the fitted model to `saved_model/`.
+
+Cleaning and imputation are the first steps of each model's scikit-learn `Pipeline`, so in steps 4 and 5 every cross-validation fold is cleaned and imputed using only its own training rows, and the test rows play no part in training or in choosing the threshold.
 
 ## Key EDA findings
 - **Target:** 19.7% of readings need maintenance (about 1 in 5), so plain accuracy is misleading.
@@ -71,10 +103,20 @@ Settings are in `config.yaml`: the shared ones (data path, seed, test size, aler
 - **Recall limit:** only 45.3% of readings needing maintenance are anomaly-flagged "obvious" cases; the other 54.7% look like normal readings on every sensor. A sensors-only rule (temperature > 90 or vibration > 80) has precision 1.000 but recall only 0.406, so recall of about 0.4 is the limit for any model that sees only the sensors (see Results).
 
 ## Feature engineering
-Inputs: the five sensors (`temperature`, `vibration`, `humidity`, `pressure`, `energy_consumption`) plus:
-- `vibration` replaced by its absolute value (sign flips are recoverable).
-- `temperature_missing` (0/1) flag, so a model can still use the fact that the reading was missing.
-- Missing `temperature` filled with the median learned from the training data only (random forest, decision tree). Gradient boosting handles missing values natively, so it skips this step.
+How each of the 13 columns is used (the reasons are in Key EDA findings):
+
+| Column | Used as | Treatment |
+|---|---|---|
+| `temperature` | Input | A `temperature_missing` (0/1) flag is added, so a model can still use the fact that the reading was missing. Missing values (14%) are filled with the median of the training rows (random forest, decision tree); gradient boosting handles missing values natively, so it skips this step. |
+| `vibration` | Input | Replaced by its absolute value: the negative readings are sign flips. |
+| `humidity`, `pressure`, `energy_consumption` | Input | Used unchanged. The EDA found no signal in them, and every model gives them almost no weight (see Models and tuning). |
+| `maintenance_required` | Target | 0 = no maintenance, 1 = maintenance. |
+| `machine_status`, `failure_type`, `anomaly_flag`, `downtime_risk` | Not used | Leakage: they record a failure or anomaly that has already been detected. |
+| `predicted_remaining_life` | Not used | Adds almost nothing beyond the sensors once the anomaly cases are set aside. |
+| `machine_id` | Not used | The maintenance rate does not depend on the machine. |
+| `timestamp` | Not used | No hour, weekday or trend effect. The random forest can add `hour` and `weekday` with `calendar_features: true` in `config.yaml` (off by default). |
+
+No scaling is needed: tree models split each sensor at a threshold, so its units do not matter.
 
 ## Models and tuning
 All three models use class weights for the 80/20 imbalance and are tuned with RandomizedSearchCV (3-fold stratified CV, scored on PR-AUC). Each alert threshold maximises F1 on out-of-fold training predictions, so the test set is only used for the final scores. Feature importance is the drop in test PR-AUC when one sensor is shuffled; in every model `temperature` and `vibration` carry almost all the signal.
@@ -112,6 +154,22 @@ All three models raise almost the same alerts as the two-threshold rule in the l
 
 **Recommended model:** the decision tree. It catches as many cases as the other two, raised no false alarms on the test set, trains in seconds, and its if-then rules can be read and checked by the maintenance team. Its PR-AUC is the lowest (0.575), but only because it gives large groups of readings the same score, and PR-AUC gives no credit for any order within a tied group; with those ties broken at random it scores 0.610, level with the random forest (0.611).
 
+## Using the saved model
+The decision tree run saves the fitted pipeline, the alert threshold and the input column names in `saved_model/decision_tree.joblib`. To raise alerts for new readings (here the first five rows of the dataset), from the project root after running the pipeline:
+```python
+import sys
+sys.path.insert(0, "src")   # the saved pipeline needs FeatureBuilder from src/common.py
+import joblib
+import pandas as pd
+
+saved = joblib.load("saved_model/decision_tree.joblib")
+readings = pd.read_csv("data/proj_machine_readings.csv").head(5)   # any rows with the five sensor columns
+
+proba = saved["pipeline"].predict_proba(readings[saved["feature_columns"]])[:, 1]
+alert = (proba >= saved["threshold"]).astype(int)   # 1 = raise a maintenance alert
+```
+The pipeline cleans raw readings itself (absolute vibration, missing-temperature flag, median fill), so new readings need no preparation. Load the model with the same scikit-learn version that saved it, for example inside the Docker image.
+
 ## Project structure
 ```
 config.yaml            settings for every model
@@ -120,7 +178,7 @@ eda.ipynb              exploratory data analysis
 src/common.py          code shared by all three models
 src/*_model.py         one file per model
 saved_model/           fitted models and result files (written by the run, not in git)
-run.sh                 runs all three models
+run.sh                 runs the selected models (all three by default) and writes saved_model/pipeline_status.csv
 Dockerfile, docker-compose.yaml, requirements.txt   environment
 ```
 
