@@ -3,7 +3,7 @@
 Predictive maintenance for EGT309 Project 1: predict `maintenance_required` (0 = no, 1 = yes) from machine sensor readings, so that an alert can be raised before unscheduled downtime.
 
 ## Group
-Group name: <Team Singapore>
+Group name: Team Singapore
 Members: Daniel, Brendan, Jayden
 
 ## Who wrote what
