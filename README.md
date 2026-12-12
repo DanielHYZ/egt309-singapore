@@ -4,6 +4,7 @@ Predictive maintenance for EGT309 Project 1: predict `maintenance_required` (0 =
 
 ## Group
 Group name: Team Singapore
+
 Members: Daniel, Brendan, Jayden
 
 ## Who wrote what
